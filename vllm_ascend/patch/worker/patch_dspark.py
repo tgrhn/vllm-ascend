@@ -14,27 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Patch DSpark draft loading to inherit the target quant config.
-
-DSpark drafts can use different quantization schemes from their targets:
-
-* Self-contained drafts (e.g. Qwen3 DSpark speculators) ship their own weights
-  and ``quantization_config``; ``get_draft_quant_config`` resolves their own
-  quant scheme and must be left alone.
-* DeepSeek-V4 DSpark drafts stored under ``mtp.*`` use the target's quantization
-  scheme. Upstream ``load_dspark_model`` derives the draft quant config via
-  ``get_draft_quant_config``, which returns ``None`` here. That builds an
-  unquantized draft, and a W4A8/W8A8 target checkpoint cannot be loaded into it
-  (the draft linear layers lack the ``weight_offset``/``weight_scale``/
-  ``scale_bias`` params the checkpoint ships), failing with a KeyError.
-* Mistral Large 4 DSpark stores BF16 draft weights in the target checkpoint.
-  Upstream's draft quantization setting must be preserved for these weights.
-
-This compatibility patch can be removed once upstream supports loading the
-same-checkpoint drafts that need the target quantization scheme.
-
-Mark draft reconstruction so disabled drafts can inherit the target collection phase.
-"""
+"""Keep Ascend context-parallel and pipeline-parallel overrides for DSpark loading."""
 
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -56,7 +36,6 @@ from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 
 _original_dspark_init = speculator_module.DSparkSpeculator.__init__
-_original_get_draft_quant_config = model_utils.get_draft_quant_config
 _original_load_dspark_model = dspark_utils.load_dspark_model
 _original_maybe_share_target_embed = eagle_utils.maybe_share_target_embed
 
@@ -148,19 +127,8 @@ def _pp_safe_maybe_share_target_embed(draft_model, draft_inner, target_inner):
     return _original_maybe_share_target_embed(draft_model, draft_inner, target_inner)
 
 
-def _load_dspark_model_with_target_quant(target_model, vllm_config):
-    # ``load_dspark_model`` imports ``get_draft_quant_config`` from inside the
-    # function body, so overriding the module attribute before the call and
-    # restoring it afterwards is enough to redirect it.
-    speculative_config = vllm_config.speculative_config
-    draft_model_config = speculative_config.draft_model_config
-    inherits_target_quant = (
-        draft_model_config.model == vllm_config.model_config.model
-        and "MistralLarge4DSparkModel" not in draft_model_config.architectures
-    )
+def _load_dspark_model(target_model, vllm_config):
     spec_pp_support = resolve_spec_pp_support(vllm_config)
-    if inherits_target_quant:
-        model_utils.get_draft_quant_config = lambda _vllm_config: vllm_config.quant_config
     eagle_utils.maybe_share_target_embed = _pp_safe_maybe_share_target_embed
     try:
         # Native draft loading already sets PP=1, but still reads the target's
@@ -172,14 +140,12 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
             return _original_load_dspark_model(target_model, vllm_config)
     finally:
         eagle_utils.maybe_share_target_embed = _original_maybe_share_target_embed
-        if inherits_target_quant:
-            model_utils.get_draft_quant_config = _original_get_draft_quant_config
 
 
 # The speculator binds ``load_dspark_model`` by name at import time, so both
 # the utils module and the speculator module must point at the wrapper.
-dspark_utils.load_dspark_model = _load_dspark_model_with_target_quant
-speculator_module.load_dspark_model = _load_dspark_model_with_target_quant
+dspark_utils.load_dspark_model = _load_dspark_model
+speculator_module.load_dspark_model = _load_dspark_model
 
 # Both the upstream runner and the Ascend speculator construct this class.
 speculator_module.DSparkSpeculator.__init__ = _dspark_init
