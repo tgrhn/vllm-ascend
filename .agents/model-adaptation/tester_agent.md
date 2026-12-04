@@ -16,4 +16,10 @@ Record model root, resolved quantization, both code revisions, dataset and split
 - Report scored correct/total, accuracy, mean completion tokens, finish reasons, and request failures. Compute aggregates over the declared runs and verify sample counts. Inspect raw output to distinguish a model error from answer extraction or truncation.
 - For repeat-run comparisons, preserve per-question IDs and predictions. Report each score and the arithmetic mean and spread. Compute majority vote only when predictions align and a tie rule is recorded. For a repeated miss, compare the same raw answers, token counts, finish reasons and extracted values across runs before attributing the difference to precision or implementation.
 
+## Choose regression coverage for Triton changes
+
+- For naming, documentation and test moves, verify that production behavior is unchanged and confirm the same pytest cases still collect. Distinguish collection from execution. A renamed JIT kernel warrants a targeted NPU compile and replay smoke when hardware is available. Skip full AIME or GPQA for mechanical changes alone.
+- For changes to arithmetic, rounding, guards, layout handling or dispatch, run the affected operator against an independent reference on the target NPU. Cover supported layouts, fallback inputs and changed-input graph replay where applicable. Add a matched model precision run when model-visible behavior may change.
+- Keep shared fixtures and references together. When consolidating test modules, preserve coverage and update CI selectors, timing entries and documented pytest paths that reference moved cases.
+
 Return artifact paths, final or partial counts and scores, and any blocked or unverified comparisons.

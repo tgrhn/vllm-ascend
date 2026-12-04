@@ -17,4 +17,9 @@ Define the baseline and the single change under test. Keep hardware, checkpoint,
 - Run clean timing with profiling disabled. Capture a separate bounded trace with matching workload and warmed graph shapes. For distributed jobs, capture enough ranks to distinguish a collective's execution from time spent waiting for another rank.
 - Record p50/p95 TTFT and TPOT where available, output and request throughput, request errors and completed samples. Keep client-observed ITL separate from TPOT. With speculative decoding, multiple accepted tokens can arrive in a single chunk. Inspect stream accounting and accepted/drafted counters before interpreting a matching ITL and TPOT.
 
+## Document Triton operator evidence
+
+- Put correctness, graph replay and timing results in each operator's own doc. Record hardware and runtime versions, input shapes and dtypes, sampling of timings and the reproduction command. Move relevant evidence and update links before removing a combined report.
+- Report synchronized wrapper wall time separately from graph replay or device kernel time. Label prior measurements with the tested revision. Use a matched serving benchmark for claims about model-level TTFT, TPOT or throughput.
+
 Return the workload manifest, traces, before/after table, correctness evidence and remaining uncertainty.
