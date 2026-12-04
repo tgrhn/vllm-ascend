@@ -2,9 +2,18 @@
 
 Record model root, resolved quantization, both code revisions, dataset and split, prompt and scoring rules, generation cap, sampling, concurrency and seed policy before running. Use the same benchmark configuration for compared variants and retain raw responses where available.
 
+## Resolve the protocol before launching
+
+- Ask for the intended reference and max generation length, sampling, reasoning effort and number of runs when these affect comparability and are still missing. If matching a published run, inspect the original model card, evaluation config or harness first. For example, the [AMD Mistral MXFP4 model card](https://huggingface.co/amd/Mistral-Large-4-1T-A52B-Quark-MXFP4) is a reference to investigate for repeat-run comparisons. A published mean output length measures the responses and cannot establish the generation cap by itself.
+- Prefer the saved AISBench config and verify its **effective** values in the run's exported config. Historical local examples used GPQA Diamond (198 questions, 96,000 generated tokens), AIME 2026 (30 questions, roughly 130K requested), and MMMU-Pro Standard (131,072 generated tokens). Confirm the exact limit for each run and ensure the server context accommodates both the rendered prompt and the requested completion. For multimodal tests, verify image assets and request encoding with a smoke example.
+- A historical reasoning profile used temperature 1.0, top-p 0.95, medium reasoning effort and omitted request top-k and seed. Inspect effective server defaults and distinguish the engine seed from a request seed. Use task-specific settings from the selected reference when they differ.
+
+## Run and score
+
 - Start with a smoke request and verify the server-side counter moves. Use independent result directories and resume only matching configurations.
 - Track completed, active and failed requests. For a long final request, compare generation counters across polls before declaring a stall.
 - Advance sequential runs only after a verified exit or final summary. Check that the controller sees its completion condition and confirm the next service and workload really start.
 - Report scored correct/total, accuracy, mean completion tokens, finish reasons, and request failures. Compute aggregates over the declared runs and verify sample counts. Inspect raw output to distinguish a model error from answer extraction or truncation.
+- For repeat-run comparisons, preserve per-question IDs and predictions. Report each score and the arithmetic mean and spread. Compute majority vote only when predictions align and a tie rule is recorded. For a repeated miss, compare the same raw answers, token counts, finish reasons and extracted values across runs before attributing the difference to precision or implementation.
 
 Return artifact paths, final or partial counts and scores, and any blocked or unverified comparisons.
