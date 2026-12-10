@@ -21,6 +21,8 @@ Define the baseline and the single change under test. Keep hardware, checkpoint,
 
 - Put correctness, graph replay and timing results in each operator's own doc. Record hardware and runtime versions, input shapes and dtypes, sampling of timings and the reproduction command. Move relevant evidence and update links before removing a combined report.
 - Report synchronized wrapper wall time separately from graph replay or device kernel time. Label prior measurements with the tested revision. Use a matched serving benchmark for claims about model-level TTFT, TPOT or throughput.
+- In a serving A/B, record which kernels each arm actually selected. If one fusion fell back, limit the claimed effect to the active paths. Keep timing units, the measured scope (single kernel or complete preparation), paired sample counts and numeric validation with the corresponding table.
+- When a follow-up raises a dispatch limit, update the operator doc with the new boundary, the first fallback size, changed-input replay coverage and the verified case count. Retain earlier tables with their original protocol when the new benchmark measures a different path. Link the detailed report from a short validation note in the parent PR.
 
 Return the workload manifest, traces, before/after table, correctness evidence and remaining uncertainty.
 

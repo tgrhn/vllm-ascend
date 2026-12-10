@@ -28,3 +28,4 @@ Reference cases are [Mistral #21014](https://github.com/vllm-project/vllm-ascend
 - Keep model semantics in the adapter. Shared runners, backends and device operators use explicit interfaces built around tensor contracts and capabilities. A new model should be able to use the same interface without a new architecture-name check.
 - Establish the reference path first. Add a fast path once its prerequisites, fallback and numeric behavior are verified. Keep independent optimizations in separate changes when they can be reviewed and validated independently.
 - Before requesting review, validate the final diff against the current upstream base and record which checks executed on the exact revision. Track approvals and hardware validation separately.
+- Before handing off a change, confirm that its config, tests, user-facing docs and PR summary describe the same behavior. Record which full CI jobs and NPU runs still need to execute.

@@ -51,4 +51,5 @@ For cross-cutting features outside the table, consult the [Feature Guide](https:
 ## Defaults and fallbacks
 
 - Enable a feature by default where device capabilities and runtime inputs prove it is safe. When users need a switch, use typed `additional_config`, validate the value and document its default, prerequisites and fallback. Follow the repository's environment-variable review policy for exceptions.
+- Reuse the existing feature switch when a model participates in the same behavior. Trace the effective setting through defaults, legacy inputs, topology checks, constructor selection and runtime dispatch. Use one derived decision throughout. When retiring an adaptation-only switch, remove its config entry, docs, launch examples and branches that existed only for that switch. Verify on and off, plus unsupported topologies, before reporting the migration complete.
 - Check the effective path on supported and unsupported devices, at the dispatch limit and just beyond it. For shared feature changes, exercise an existing model that uses the same backend. Verify downstream consumers before changing scale layout, cache metadata or synchronization.

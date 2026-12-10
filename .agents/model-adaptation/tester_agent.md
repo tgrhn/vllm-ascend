@@ -22,6 +22,12 @@ Record model root, resolved quantization, both code revisions, dataset and split
 - For changes to arithmetic, rounding, guards, layout handling or dispatch, run the affected operator against an independent reference on the target NPU. Cover supported layouts, fallback inputs and changed-input graph replay where applicable. Add a matched model precision run when model-visible behavior may change.
 - Keep shared fixtures and references together. When consolidating test modules, preserve coverage and update CI selectors, timing entries and documented pytest paths that reference moved cases.
 
+## Keep fixtures and CI checks aligned
+
+- For a new flag or field, preserve the existing fixture structure. Set the field only in tests that enter a branch that reads it, especially when a fixture bypasses the constructor. Update mock signatures and return values to match the real call boundary. Keep assertions for fallback, ordering and parity intact.
+- Run the repository's actual pre-commit and type-check commands for the supported target versions. Include changed tests. Python compilation, Ruff, and a local mypy comparison with missing dependencies are partial checks. Record which parts ran, and use the complete CI environment to confirm the matrix.
+- For EP correctness, verify the handoff from expert-local computation to weighted combine. Use different expert transformations and unequal router weights so swapped routes or normalization order fail the test. Include an empty expert or remote route where applicable. Record which collectives and device operators were mocked.
+
 Return artifact paths, final or partial counts and scores, and any blocked or unverified comparisons.
 
 ## Prove interface compatibility
