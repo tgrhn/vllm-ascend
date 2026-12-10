@@ -22,3 +22,9 @@ Before launch, agree on the benchmark objective, reference result and acceptance
 Give each assignee the model and checkpoint path, target vLLM and vLLM-Ascend refs, allowed hosts and devices, intended hardware and topology, build or mutation permissions, and artifact destination. Each handoff records the exact revisions, local overlays, commands, relevant log excerpts, result and remaining unknowns. Keep evidence for each checkpoint and configuration.
 
 Reference cases are [Mistral #21014](https://github.com/vllm-project/vllm-ascend/pull/21014) and [Muse Spark #19819](https://github.com/vllm-project/vllm-ascend/pull/19819). Treat historical hosts, flags, results and limits as examples and verify them for the current task.
+
+## Shared design and validation rules
+
+- Keep model semantics in the adapter. Shared runners, backends and device operators use explicit interfaces built around tensor contracts and capabilities. A new model should be able to use the same interface without a new architecture-name check.
+- Establish the reference path first. Add a fast path once its prerequisites, fallback and numeric behavior are verified. Keep independent optimizations in separate changes when they can be reviewed and validated independently.
+- Before requesting review, validate the final diff against the current upstream base and record which checks executed on the exact revision. Track approvals and hardware validation separately.

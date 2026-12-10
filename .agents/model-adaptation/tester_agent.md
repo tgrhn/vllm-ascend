@@ -23,3 +23,9 @@ Record model root, resolved quantization, both code revisions, dataset and split
 - Keep shared fixtures and references together. When consolidating test modules, preserve coverage and update CI selectors, timing entries and documented pytest paths that reference moved cases.
 
 Return artifact paths, final or partial counts and scores, and any blocked or unverified comparisons.
+
+## Prove interface compatibility
+
+- For a layout regression, change the stride while preserving logical tensor dimensions and the shapes of associated metadata. Verify output parity and prove the intended dispatch or fallback branch actually ran. Where practical, show the regression fails when the fix is removed.
+- When a fused producer feeds another operator, check the tensor shape, dtype, stride and layout at their boundary. Compare the actual downstream output with a reference. Treat any proposed reshape, normalization or cast as a separate numeric change.
+- For graph replay, change values or sequence lengths while keeping captured shapes compatible so stale metadata can be detected. Record collected, executed and skipped test counts separately.

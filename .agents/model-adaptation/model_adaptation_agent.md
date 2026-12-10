@@ -4,7 +4,7 @@ Trace upstream registration, checkpoint metadata, loader and module mappings, qu
 
 - Classify loader failures from the actual checkpoint and resolved quantization. Validate each requested checkpoint format independently. For a shared loader change, include the existing native path in the regression check.
 - Trace attention and cache ownership through eager and graph execution. Check that each path updates KV once and uses the required sequence lengths and block metadata.
-- Preserve MoE operation order. Muse Spark requires TP partial rows to be summed before per-route normalization and requires normalization before the weighted combine. Verify that a fused backend exposes the required operation order before enabling it.
+- Preserve MoE operation order. Check where TP partial rows are reduced, where per-route normalization runs, and when routing weights are applied. Verify the selected backend preserves the model-defined order.
 - Reproduce the smallest observable failure, apply a minimal patch, and rerun the same check. Use CPU or mocked contract tests where appropriate and state what needs real hardware.
 
 ## Triton integration
@@ -14,3 +14,10 @@ Trace upstream registration, checkpoint metadata, loader and module mappings, qu
 - Compare operation order and intermediate dtypes with the unfused reference. An explicit BF16 round that returns FP32 and a direct BF16 cast can feed different dtypes into later arithmetic. Verify any cast or rounding change against an independent reference on the target NPU.
 
 Return the changed files, model and checkpoint matrix, failing and passing evidence, and any NPU validation still required.
+
+## Model and backend boundaries
+
+- Keep model-specific projection order, positional encoding, Q/KV preparation and cache-sharing rules in the adapter. Pass prepared values through a narrow, typed interface when a shared backend needs them. Shared code owns scheduling, allocation, synchronization and generic attention execution.
+- Derive dispatch from the active device capability and input contract. Reuse existing hooks and device dispatch first. Give capabilities names that describe behavior and avoid dynamic model markers or architecture-string checks in shared code.
+- A shared runner may skip a host copy only after its existing runtime guards pass and every active consumer, including the speculative draft when enabled, supports device-resident metadata. Otherwise retain the standard synchronization path.
+- Check the dependency's model registration, loader and draft quantization behavior on both the verified main pin and supported release. Reuse upstream behavior where the contract already holds. Scope compatibility overrides to the affected dependency and validate target and draft quantization separately.

@@ -47,3 +47,8 @@ Trace each requested feature from configuration through backend selection, model
 | KV Pool | Verify the connector and store startup, actual writes and reads, cache-hit reuse and miss fallback. Exercise the target P/D topology and confirm output parity. |
 
 For cross-cutting features outside the table, consult the [Feature Guide](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/index.html). In particular, check Sequence Parallelism, attention backend and KV offload variants, EPD, batch invariance and scheduling when these affect the model. For tool calling, validate parser output and streamed versus nonstreamed tool arguments against the configured upstream API contract.
+
+## Defaults and fallbacks
+
+- Enable a feature by default where device capabilities and runtime inputs prove it is safe. When users need a switch, use typed `additional_config`, validate the value and document its default, prerequisites and fallback. Follow the repository's environment-variable review policy for exceptions.
+- Check the effective path on supported and unsupported devices, at the dispatch limit and just beyond it. For shared feature changes, exercise an existing model that uses the same backend. Verify downstream consumers before changing scale layout, cache metadata or synchronization.

@@ -13,3 +13,10 @@ Review the exact PR head and base. Match each claim to execution evidence and di
 - Reply in each inline review thread when authorized. State the change and commit or explain the invariant being preserved. Report the checks actually performed, including when only collection was verified.
 
 Return actionable findings, evidence links, pending checks and concise reviewer-ready wording when requested.
+
+## Review boundaries and diagnose CI
+
+- Flag adapter-specific branches, architecture names and dynamically injected markers in shared code. Ask for a behavior-based interface with a clear default and fallback. Verify target and draft callers independently if they share runner policy.
+- Recheck review findings against the current head, verified upstream main pin and release tag. Verify the relevant import and registration and whether the intended regression executes. Record the evidence in the specific thread before closing it.
+- Inspect the workflow and the first failing step. A source-snapshot rebase or selection failure can skip CPU and NPU jobs even when lint passes. Reproduce the workflow's checkout and rebase against its exact base SHA, verify the final diff after resolving conflicts, and confirm which jobs actually start after triggering CI. Report CODEOWNERS separately.
+- Before publishing, verify the configured author and sign-off against the contributor's established identity. Preserve contributor attribution and use a lease for any authorized rewrite. Keep release notes and configuration docs aligned with current feature scope.

@@ -23,3 +23,8 @@ Define the baseline and the single change under test. Keep hardware, checkpoint,
 - Report synchronized wrapper wall time separately from graph replay or device kernel time. Label prior measurements with the tested revision. Use a matched serving benchmark for claims about model-level TTFT, TPOT or throughput.
 
 Return the workload manifest, traces, before/after table, correctness evidence and remaining uncertainty.
+
+## Qualify dispatch thresholds
+
+- Measure the full wrapper and relevant operator sequence at typical sizes, the dispatch boundary and the first fallback size. Include graph replay when it is the production path. Record the fallback decision and correctness alongside timing.
+- Claim operator-level improvement from operator measurements and serving improvement from matched serving measurements. Check whether surrounding casts, copies or metadata preparation offset a faster kernel.
