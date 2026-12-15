@@ -176,7 +176,9 @@ def test_mla_query_fallback_preserves_inputs(kind):
         torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("kind", ["empty", "too_many_tokens", "dtype", "kv_layout", "rope_dtype"])
+@pytest.mark.parametrize(
+    "kind", ["empty", "too_many_tokens", "dtype", "kv_layout", "rope_dtype", "cos_stride", "sin_stride"]
+)
 def test_mla_key_fallback_preserves_inputs(kind):
     _, kv, _, _, _, cosine, sine = mla_inputs(17 if kind == "too_many_tokens" else 3, 8, torch.float32, False)
     if kind == "empty":
@@ -187,6 +189,10 @@ def test_mla_key_fallback_preserves_inputs(kind):
         kv = torch.zeros((3, 1, 1, 1152), dtype=torch.bfloat16, device="npu")[..., ::2]
     elif kind == "rope_dtype":
         cosine = cosine.float()
+    elif kind == "cos_stride":
+        cosine = cosine.repeat_interleave(2, dim=-1)[..., ::2]
+    elif kind == "sin_stride":
+        sine = sine.repeat_interleave(2, dim=-1)[..., ::2]
     args = (kv, cosine, sine)
     snapshots = [x.clone() for x in args]
     assert try_slice_k_rope(*args) is None

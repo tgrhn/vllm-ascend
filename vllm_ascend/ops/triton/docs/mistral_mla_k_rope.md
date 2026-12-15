@@ -26,10 +26,12 @@
 
 - All tensors use the same NPU; inputs contain finite values. The second
   frequency half repeats the first. Row strides may include gathered-table padding.
-- The caller supplies the KV view and both RoPE tables with the device
-  placement and per-row layouts listed above. The wrapper returns `None` for
-  unsupported token counts or dtypes, a noncontiguous KV projection, or a RoPE
-  table with a different row count.
+- Both the fused and native rotations require cosine and sine. The wrapper
+  raises `ValueError` if either table is missing.
+- The caller supplies the KV view and table shapes on the same NPU. The
+  wrapper returns `None` for unsupported token counts or dtypes, a noncontiguous
+  KV projection, or a table with a different row count or non-unit last stride.
+  The caller then uses native RoPE.
 - Inputs are read-only. A fresh output is allocated; cache storage is outside
   this operator.
 - Caller: `AscendSFAImpl` in `attention/sfa_v1.py`. Eligible Mistral decode

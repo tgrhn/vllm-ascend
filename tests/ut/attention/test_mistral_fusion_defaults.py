@@ -238,3 +238,12 @@ def test_mistral_invalid_query_rank_raises_before_fallback(method, arg_count):
     query = torch.empty(2, 128)
     with pytest.raises(ValueError, match="must have shape"):
         getattr(device_op.A5DeviceAdaptor, method)(*([query] * arg_count))
+
+
+@pytest.mark.parametrize("missing", ["cos", "sin"])
+def test_mistral_key_requires_both_rope_tables(missing):
+    kv = torch.empty(2, 1, 1, 576, dtype=torch.bfloat16)
+    table = torch.empty(2, 1, 1, 64, dtype=kv.dtype)
+    cos, sin = (None, table) if missing == "cos" else (table, None)
+    with pytest.raises(ValueError, match="requires both cos and sin"):
+        device_op.A5DeviceAdaptor.mistral_mla_key_rope(kv, cos, sin)

@@ -26,12 +26,16 @@ def _slice_k_rope(kv, cos, sin, output, COS_STRIDE: tl.constexpr, SIN_STRIDE: tl
 
 def try_slice_k_rope(kv, cos, sin):
     """Rotate a [T, 1, 1, 576] KV view using the worker's RoPE tables."""
+    if cos is None or sin is None:
+        raise ValueError("Mistral MLA key RoPE requires both cos and sin tables.")
+
     tokens = kv.shape[0]
     if (
         not 0 < tokens <= 16
         or kv.dtype != torch.bfloat16
         or not kv.is_contiguous()
-        or any(table.shape[0] != tokens or table.dtype != kv.dtype for table in (cos, sin))
+        # The kernel takes row strides but loads consecutive frequencies within each row.
+        or any(table.shape[0] != tokens or table.dtype != kv.dtype or table.stride(-1) != 1 for table in (cos, sin))
     ):
         return None
 
