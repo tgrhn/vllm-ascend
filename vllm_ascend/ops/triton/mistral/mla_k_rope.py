@@ -6,7 +6,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from .mla_q import _round_bf16, _supports_mla_rope_tables
+from .mla_q import _round_bf16
 
 
 @triton.jit
@@ -25,17 +25,13 @@ def _slice_k_rope(kv, cos, sin, output, COS_STRIDE: tl.constexpr, SIN_STRIDE: tl
 
 
 def try_slice_k_rope(kv, cos, sin):
-    """Return the rotated key or None for the caller's native interleave RoPE."""
-    if kv.ndim != 4:
-        raise ValueError(f"Mistral MLA KV must have shape [tokens, heads, seq_len, head_dim], got {kv.shape}.")
+    """Rotate a [T, 1, 1, 576] KV view using the worker's RoPE tables."""
     tokens = kv.shape[0]
     if (
         not 0 < tokens <= 16
-        or kv.shape[1:] != (1, 1, 576)
-        or kv.device.type != "npu"
         or kv.dtype != torch.bfloat16
         or not kv.is_contiguous()
-        or not _supports_mla_rope_tables(kv, cos, sin)
+        or any(table.shape[0] != tokens or table.dtype != kv.dtype for table in (cos, sin))
     ):
         return None
 

@@ -38,9 +38,9 @@
 - Inputs contain finite values. Callers provide floating-point SSMax inputs;
   BF16 and FP32 are the tested scalar dtypes. Query/rotary layout, shape and
   device checks select the existing fallback before launch.
-- `AscendMistralMLAAttention._prepare_sfa_query` in
-  `models/mistral_large4/model.py` requires both rotary tables when RoPE is
-  enabled and automatically selects fusion for eligible decode queries.
+- Caller: `AscendMistralMLAAttention._prepare_sfa_query` in
+  `models/mistral_large4/model.py`. Eligible Mistral decode queries use this preparation
+  automatically; there is no separate fusion switch.
 - Cosine/sine row strides and the head count specialize the JIT kernel. Token
   count changes the launch grid. There is no autotuning or new warmup policy.
 - RoPE must precede SSMax for the target Attention query. The Indexer has a

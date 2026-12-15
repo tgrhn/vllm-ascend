@@ -54,19 +54,8 @@ def _ssmax_split_rope(
     tl.store(pe + row * 64 + 32 + pair, _round_bf16(rotated_odd * scale))
 
 
-def _supports_mla_rope_tables(x, cos, sin):
-    return all(
-        table is not None
-        and table.shape == (x.shape[0], 1, 1, 64)
-        and table.device == x.device
-        and table.dtype == x.dtype
-        and table.stride(-1) == 1
-        for table in (cos, sin)
-    )
-
-
 def try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin):
-    """Return both query lanes or None so the caller applies RoPE then SSMax."""
+    """Return (q_nope, rotated q_pe), or None for the existing fallback."""
     if query.ndim != 3:
         raise ValueError(f"Mistral MLA query must have shape [tokens, heads, head_dim], got {query.shape}.")
     tokens, heads, dim = query.shape
@@ -84,7 +73,14 @@ def try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin):
             x.device == query.device and x.is_contiguous() and x.dtype in (torch.float32, torch.bfloat16)
             for x in (log_positions, weight, bias)
         )
-        or not _supports_mla_rope_tables(query, cos, sin)
+        or not all(
+            x is not None
+            and x.shape == (tokens, 1, 1, 64)
+            and x.device == query.device
+            and x.dtype == query.dtype
+            and x.stride(-1) == 1
+            for x in (cos, sin)
+        )
     ):
         return None
 

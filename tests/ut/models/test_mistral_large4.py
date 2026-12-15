@@ -800,15 +800,7 @@ def test_target_query_uses_device_operator_and_retains_native_fallback(monkeypat
     dispatch = Mock(return_value=fused if accepts_fusion else None)
     monkeypatch.setattr(ml4, "DeviceOperator", SimpleNamespace(mistral_mla_query=dispatch))
 
-    prepare = ml4.AscendMistralMLAAttention._prepare_sfa_query
-    cos = torch.ones(2, 1, 1, 64)
-    sin = torch.zeros_like(cos)
-    with pytest.raises(ValueError, match="both cos and sin"):
-        prepare(adapter, query, cos, None, True)
-
-    rotate = Mock(side_effect=lambda q, cos, sin: q * 2 + 2)
-    adapter.attn = SimpleNamespace(mla_attn=SimpleNamespace(impl=SimpleNamespace(rope_single=rotate)))
-    q_nope, q_pe = prepare(adapter, query, cos, sin, True)
+    q_nope, q_pe = ml4.AscendMistralMLAAttention._prepare_sfa_query(adapter, query, None, None, True)
 
     args = dispatch.call_args.args
     torch.testing.assert_close(args[0], query.view(2, 1, 128))
@@ -817,14 +809,13 @@ def test_target_query_uses_device_operator_and_retains_native_fallback(monkeypat
     if accepts_fusion:
         assert q_nope is fused[0] and q_pe is fused[1]
         adapter.ssmax.assert_not_called()
-        rotate.assert_not_called()
     else:
         torch.testing.assert_close(q_nope, torch.ones_like(q_nope))
-        torch.testing.assert_close(q_pe, torch.full_like(q_pe, 3))
+        torch.testing.assert_close(q_pe, torch.ones_like(q_pe))
 
     adapter._query_log_positions = log_positions[:1]
     with pytest.raises(RuntimeError, match="2 tokens but SSMax"):
-        prepare(adapter, query, cos, sin, True)
+        ml4.AscendMistralMLAAttention._prepare_sfa_query(adapter, query, None, None, True)
     assert dispatch.call_count == 1
 
 

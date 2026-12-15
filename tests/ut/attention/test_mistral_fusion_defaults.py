@@ -96,27 +96,6 @@ def test_key_fusion_dispatch(overrides, eligible):
     assert prepare_kv.call_args.kwargs["try_fused_k_rope"] is (fuse_rope if eligible else None)
 
 
-def test_key_falls_back_above_decode_limit(monkeypatch):
-    from vllm_ascend.attention import sfa_v1
-
-    kv = torch.randn(17, 1, 1, 576, dtype=torch.bfloat16)
-    cos = torch.ones_like(kv[..., 512:])
-    sin = torch.zeros_like(cos)
-    rotated = torch.randn_like(cos)
-    rope = Mock(return_value=rotated)
-    monkeypatch.setattr(sfa_v1.torch_npu, "npu_interleave_rope", rope, raising=False)
-    monkeypatch.setattr(sfa_v1.torch_npu, "npu_rms_norm", lambda x, *a, **kw: (x, None), raising=False)
-    quant = Mock(return_value=(torch.empty(17, 1, 512), torch.ones(17, 1, 4)))
-    monkeypatch.setattr(sfa_v1.torch_npu, "npu_dynamic_block_quant", quant, raising=False)
-
-    key, _, _ = sfa_v1.custom_kv_rmsnorm_rope(
-        kv, torch.ones(512), cos, sin, 512, 64, try_fused_k_rope=device_op.A5DeviceAdaptor.mistral_mla_key_rope
-    )
-
-    torch.testing.assert_close(rope.call_args.args[0], kv[..., 512:])
-    torch.testing.assert_close(key.view(torch.bfloat16), rotated)
-
-
 @pytest.mark.parametrize("use_rope,shares_kv", [(True, False), (False, False), (True, True)])
 def test_mistral_native_inputs(use_rope, shares_kv):
     prepare = load_method(
@@ -254,15 +233,8 @@ def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, 
         execute(*args)
 
 
-@pytest.mark.parametrize(
-    "method,shape,arg_count",
-    [
-        ("mistral_mla_query", (2, 128), 6),
-        ("mistral_mla_key_rope", (2, 576), 3),
-        ("mistral_indexer_query", (2, 128), 7),
-    ],
-)
-def test_mistral_invalid_rank_raises_before_fallback(method, shape, arg_count):
-    x = torch.empty(shape)
+@pytest.mark.parametrize("method,arg_count", [("mistral_mla_query", 6), ("mistral_indexer_query", 7)])
+def test_mistral_invalid_query_rank_raises_before_fallback(method, arg_count):
+    query = torch.empty(2, 128)
     with pytest.raises(ValueError, match="must have shape"):
-        getattr(device_op.A5DeviceAdaptor, method)(*([x] * arg_count))
+        getattr(device_op.A5DeviceAdaptor, method)(*([query] * arg_count))

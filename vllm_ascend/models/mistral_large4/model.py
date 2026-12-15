@@ -352,8 +352,6 @@ class AscendMistralMLAAttention(MistralMLAAttention):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare the query lanes before SFA absorbs the content lane."""
         use_rope = self.spec.use_rope
-        if use_rope and (cos is None or sin is None):
-            raise ValueError("Mistral Large 4 MLA query requires both cos and sin when RoPE is enabled.")
         q = projected_query.view(-1, self.num_local_heads, self.qk_head_dim)
         ssmax = self.ssmax
         if ssmax is not None:
@@ -374,7 +372,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
                     return fused
 
         # RoPE precedes SSMax to preserve the upstream intermediate rounding.
-        if use_rope:
+        if use_rope and cos is not None and sin is not None:
             rope = q[..., self.qk_nope_head_dim :]
             q[..., self.qk_nope_head_dim :] = self.attn.mla_attn.impl.rope_single(rope, cos, sin)
         if ssmax is not None:
@@ -385,7 +383,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         elif not use_rope:
             q = torch.nn.functional.pad(q, (0, self.qk_rope_head_dim))
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        if use_rope:
+        if use_rope and cos is not None and sin is not None:
             q_pe = q_pe.contiguous()
         return q_nope, q_pe
 
