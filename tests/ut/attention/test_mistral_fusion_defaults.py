@@ -60,7 +60,7 @@ def test_key_fusion_dispatch(overrides, eligible):
         "_select_k_rope_fusion",
         {
             "torch": torch,
-            "DeviceOperator": SimpleNamespace(try_mistral_mla_key_rope=fuse_rope),
+            "DeviceOperator": SimpleNamespace(mistral_mla_key_rope=fuse_rope),
             "get_forward_context": lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
             "CUDAGraphMode": GraphMode,
         },
@@ -94,6 +94,27 @@ def test_key_fusion_dispatch(overrides, eligible):
     kv = torch.zeros(1, latent_dim + rope_dim)
     assert caller(impl, kv, None, None, (), torch.zeros(1), metadata) == ("key", "content")
     assert prepare_kv.call_args.kwargs["try_fused_k_rope"] is (fuse_rope if eligible else None)
+
+
+def test_key_falls_back_above_decode_limit(monkeypatch):
+    from vllm_ascend.attention import sfa_v1
+
+    kv = torch.randn(17, 1, 1, 576, dtype=torch.bfloat16)
+    cos = torch.ones_like(kv[..., 512:])
+    sin = torch.zeros_like(cos)
+    rotated = torch.randn_like(cos)
+    rope = Mock(return_value=rotated)
+    monkeypatch.setattr(sfa_v1.torch_npu, "npu_interleave_rope", rope, raising=False)
+    monkeypatch.setattr(sfa_v1.torch_npu, "npu_rms_norm", lambda x, *a, **kw: (x, None), raising=False)
+    quant = Mock(return_value=(torch.empty(17, 1, 512), torch.ones(17, 1, 4)))
+    monkeypatch.setattr(sfa_v1.torch_npu, "npu_dynamic_block_quant", quant, raising=False)
+
+    key, _, _ = sfa_v1.custom_kv_rmsnorm_rope(
+        kv, torch.ones(512), cos, sin, 512, 64, try_fused_k_rope=device_op.A5DeviceAdaptor.mistral_mla_key_rope
+    )
+
+    torch.testing.assert_close(rope.call_args.args[0], kv[..., 512:])
+    torch.testing.assert_close(key.view(torch.bfloat16), rotated)
 
 
 @pytest.mark.parametrize("use_rope,shares_kv", [(True, False), (False, False), (True, True)])
@@ -176,7 +197,7 @@ def test_indexer_falls_back_when_device_declines_fusion():
         relative,
         "AscendMistralIndexerBackend",
         "_project_query_and_weights",
-        {"torch": torch, "DeviceOperator": SimpleNamespace(try_mistral_indexer_query=fused)},
+        {"torch": torch, "DeviceOperator": SimpleNamespace(mistral_indexer_query=fused)},
     )
     query = torch.zeros(3, 32, 128)
     weights = torch.zeros(3, 32)
@@ -210,9 +231,9 @@ def test_indexer_falls_back_when_device_declines_fusion():
 @pytest.mark.parametrize(
     "method,module,wrapper,arg_count",
     [
-        ("try_mistral_mla_query", "mla_q", "try_ssmax_split_rope", 6),
-        ("try_mistral_mla_key_rope", "mla_k_rope", "try_slice_k_rope", 3),
-        ("try_mistral_indexer_query", "indexer_q", "try_fused_indexer_query", 7),
+        ("mistral_mla_query", "mla_q", "try_ssmax_split_rope", 6),
+        ("mistral_mla_key_rope", "mla_k_rope", "try_slice_k_rope", 3),
+        ("mistral_indexer_query", "indexer_q", "try_fused_indexer_query", 7),
     ],
 )
 def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, arg_count):
@@ -222,11 +243,26 @@ def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, 
             getattr(adaptor, method)(*args)
 
     fused = object()
-    kernel = Mock(side_effect=[fused, None])
-    monkeypatch.setattr(device_op, "HAS_TRITON", False)
+    kernel = Mock(side_effect=[fused, None, RuntimeError("kernel failed")])
     monkeypatch.setitem(sys.modules, f"vllm_ascend.ops.triton.mistral.{module}", SimpleNamespace(**{wrapper: kernel}))
 
     execute = getattr(device_op.A5DeviceAdaptor, method)
     assert execute(*args) is fused
     kernel.assert_called_once_with(*args)
     assert execute(*args) is None
+    with pytest.raises(RuntimeError, match="kernel failed"):
+        execute(*args)
+
+
+@pytest.mark.parametrize(
+    "method,shape,arg_count",
+    [
+        ("mistral_mla_query", (2, 128), 6),
+        ("mistral_mla_key_rope", (2, 576), 3),
+        ("mistral_indexer_query", (2, 128), 7),
+    ],
+)
+def test_mistral_invalid_rank_raises_before_fallback(method, shape, arg_count):
+    x = torch.empty(shape)
+    with pytest.raises(ValueError, match="must have shape"):
+        getattr(device_op.A5DeviceAdaptor, method)(*([x] * arg_count))

@@ -3,8 +3,9 @@
 ## Description
 
 - **Function**: `try_ssmax_split_rope` prepares the content and RoPE query lanes
-  for Mistral Large 4 BF16 decode. Unsupported inputs return `None` so the
-  attention implementation can use its ordinary path.
+  for Mistral Large 4 BF16 decode. A query with rank other than three raises
+  `ValueError`. Unsupported fusion layouts return `None` before launch so the
+  caller applies RoPE followed by SSMax.
 - **Formula**: with BF16 rounding `R`, SSMax is
   `scale = R(R(R(log(position + 1)) * R(slope)) + R(bias))`. The content output is
   `R(q_content * scale)`. The RoPE output first rounds the rotated raw query,
@@ -37,9 +38,9 @@
 - Inputs contain finite values. Callers provide floating-point SSMax inputs;
   BF16 and FP32 are the tested scalar dtypes. Query/rotary layout, shape and
   device checks select the existing fallback before launch.
-- Caller: `AscendSFAImpl._mistral_q_proj_and_k_up_proj` in
-  `attention/sfa_v1.py`. Eligible Mistral decode queries use this preparation
-  automatically; there is no separate fusion switch.
+- `AscendMistralMLAAttention._prepare_sfa_query` in
+  `models/mistral_large4/model.py` requires both rotary tables when RoPE is
+  enabled and automatically selects fusion for eligible decode queries.
 - Cosine/sine row strides and the head count specialize the JIT kernel. Token
   count changes the launch grid. There is no autotuning or new warmup policy.
 - RoPE must precede SSMax for the target Attention query. The Indexer has a

@@ -79,9 +79,12 @@ def try_fused_indexer_query(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Prepare the Indexer query and contiguous score weights on supported layouts."""
+    """Prepare the query and contiguous weights, or return None before launch.
+
+    On fallback the caller applies SSMax then RoPE and keeps the original weights.
+    """
     if query.ndim != 3:
-        return None
+        raise ValueError(f"Mistral indexer query must have shape [tokens, heads, head_dim], got {query.shape}.")
     tokens, heads, head_dim = query.shape
     pack_weights = not weights.is_contiguous()
     if (

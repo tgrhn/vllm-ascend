@@ -870,6 +870,7 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        _validate_model_config(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)
 
         # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.
@@ -1126,20 +1127,28 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
     )
 
 
+def _is_mistral_large4(model_config: ModelConfig) -> bool:
+    return model_config.architecture == "MistralLarge4ForCausalLM" or (
+        model_config.architecture == "PixtralForConditionalGeneration"
+        and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
+    )
+
+
+def _validate_model_config(vllm_config: VllmConfig) -> None:
+    # Check ML4 support independently of the user-selected KV cache dtype.
+    if _is_mistral_large4(vllm_config.model_config) and not get_current_hardware_profile().supports(
+        HardwareCapability.FP8_ATTENTION
+    ):
+        raise ValueError("Mistral Large 4 is currently supported only on Ascend 950 (A5).")
+
+
 def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:
     """Use Ascend's native FP8 SFA cache for the format selected by upstream Mistral Large 4."""
     # TODO: Upstream Mistral Large 4 should select "fp8" instead of
     # "fp8_ds_mla" when running on NPU. Remove this workaround once
     # upstream supports NPU-specific KV cache dtype selection.
     cache_config = vllm_config.cache_config
-    if cache_config.cache_dtype != "fp8_ds_mla":
-        return
-
-    model_config = vllm_config.model_config
-    if model_config.architecture == "MistralLarge4ForCausalLM" or (
-        model_config.architecture == "PixtralForConditionalGeneration"
-        and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
-    ):
+    if cache_config.cache_dtype == "fp8_ds_mla" and _is_mistral_large4(vllm_config.model_config):
         cache_config.cache_dtype = "fp8"
 
 

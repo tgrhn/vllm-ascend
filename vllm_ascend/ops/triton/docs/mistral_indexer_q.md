@@ -33,7 +33,9 @@
 
 - `T>0`; finite inputs, all on the same NPU. For 64-wide tables the second
   half repeats the first.
-- Unsupported shapes, layouts or dtypes return `None` for the existing fallback.
+- A query with rank other than three raises `ValueError`. Unsupported fusion
+  shapes, layouts or dtypes return `None` before launch. The caller applies
+  SSMax followed by RoPE and retains the original scoring weights.
 - No input is modified. Contiguous input weights are returned by alias;
   noncontiguous supported weights are copied to a fresh contiguous tensor.
 - Caller: `AscendMistralIndexerBackend._project_query_and_weights` in

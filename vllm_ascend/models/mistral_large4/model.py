@@ -340,7 +340,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             and attn_metadata.num_decode_tokens > 0
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
         ):
-            return DeviceOperator.try_mistral_mla_key_rope
+            return DeviceOperator.mistral_mla_key_rope
         return None
 
     def _prepare_sfa_query(
@@ -352,6 +352,8 @@ class AscendMistralMLAAttention(MistralMLAAttention):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare the query lanes before SFA absorbs the content lane."""
         use_rope = self.spec.use_rope
+        if use_rope and (cos is None or sin is None):
+            raise ValueError("Mistral Large 4 MLA query requires both cos and sin when RoPE is enabled.")
         q = projected_query.view(-1, self.num_local_heads, self.qk_head_dim)
         ssmax = self.ssmax
         if ssmax is not None:
@@ -367,12 +369,12 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
             if decode_only and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
-                fused = DeviceOperator.try_mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
+                fused = DeviceOperator.mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
                 if fused is not None:
                     return fused
 
         # RoPE precedes SSMax to preserve the upstream intermediate rounding.
-        if use_rope and cos is not None and sin is not None:
+        if use_rope:
             rope = q[..., self.qk_nope_head_dim :]
             q[..., self.qk_nope_head_dim :] = self.attn.mla_attn.impl.rope_single(rope, cos, sin)
         if ssmax is not None:
@@ -383,7 +385,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         elif not use_rope:
             q = torch.nn.functional.pad(q, (0, self.qk_rope_head_dim))
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        if use_rope and cos is not None and sin is not None:
+        if use_rope:
             q_pe = q_pe.contiguous()
         return q_nope, q_pe
 
@@ -577,9 +579,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
 
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
         log_positions = self._step_log_positions(q.shape[0])
-        fused = DeviceOperator.try_mistral_indexer_query(
-            q, weights, log_positions, self.ssmax.s, self.ssmax.b, cos, sin
-        )
+        fused = DeviceOperator.mistral_indexer_query(q, weights, log_positions, self.ssmax.s, self.ssmax.b, cos, sin)
         if fused is not None:
             return fused
         return self.apply_indexer_rope(self._scale_indexer_query(q), cos, sin), weights

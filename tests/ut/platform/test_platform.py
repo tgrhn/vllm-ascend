@@ -37,6 +37,7 @@ from vllm_ascend.platform import (
     _validate_draft_decode_context_parallel_config,
     _validate_eplb_config,
     _validate_initial_dcp_kv_interleave,
+    _validate_model_config,
     _validate_parallel_config,
     _validate_target_dcp_config,
 )
@@ -2809,20 +2810,43 @@ class TestNPUPlatform(TestBase):
 
 
 @pytest.mark.parametrize(
-    "architecture, text_model_type, cache_dtype, expected",
+    "device,architecture,text_model_type",
     [
-        ("MistralLarge4ForCausalLM", "mistral_large4", "fp8_ds_mla", "fp8"),
-        ("PixtralForConditionalGeneration", "mistral_large_4", "fp8_ds_mla", "fp8"),
-        ("PixtralForConditionalGeneration", "mistral", "fp8_ds_mla", "fp8_ds_mla"),
-        ("MistralLarge4ForCausalLM", "mistral_large_4", "auto", "auto"),
+        (AscendDeviceType.A3, "MistralLarge4ForCausalLM", "mistral_large_4"),
+        (AscendDeviceType.A3, "PixtralForConditionalGeneration", "mistral_large_4"),
+        (AscendDeviceType.A2, "MistralLarge4ForCausalLM", "mistral_large_4"),
+        (AscendDeviceType._310P, "MistralLarge4ForCausalLM", "mistral_large_4"),
     ],
 )
-def test_normalize_mistral_large4_kv_cache_dtype(architecture, text_model_type, cache_dtype, expected):
+def test_startup_rejects_mistral_large4_before_cache_setup(device, architecture, text_model_type):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.architecture = architecture
+    config.model_config.hf_text_config.model_type = text_model_type
+    config.cache_config.cache_dtype = "auto"
+    with (
+        patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device)),
+        pytest.raises(ValueError, match="Mistral Large 4.*Ascend 950"),
+    ):
+        NPUPlatform.check_and_update_config(config)
+
+
+@pytest.mark.parametrize(
+    "device, architecture, text_model_type, cache_dtype, expected",
+    [
+        (AscendDeviceType.A5, "MistralLarge4ForCausalLM", "mistral_large4", "fp8_ds_mla", "fp8"),
+        (AscendDeviceType.A5, "PixtralForConditionalGeneration", "mistral_large_4", "fp8_ds_mla", "fp8"),
+        (AscendDeviceType.A3, "PixtralForConditionalGeneration", "mistral", "fp8_ds_mla", "fp8_ds_mla"),
+        (AscendDeviceType.A5, "MistralLarge4ForCausalLM", "mistral_large_4", "auto", "auto"),
+    ],
+)
+def test_normalize_mistral_large4_kv_cache_dtype(device, architecture, text_model_type, cache_dtype, expected):
     config = TestNPUPlatform.mock_vllm_config()
     config.model_config.architecture = architecture
     config.model_config.hf_text_config.model_type = text_model_type
     config.cache_config.cache_dtype = cache_dtype
 
+    with patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device)):
+        _validate_model_config(config)
     _normalize_mistral_large4_kv_cache_dtype(config)
 
     assert config.cache_config.cache_dtype == expected

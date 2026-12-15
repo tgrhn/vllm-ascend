@@ -62,8 +62,10 @@ class BaseDeviceAdaptor:
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
         return None
 
+    # A supported device may decline a fusion before launch. In that case
+    # the caller runs the unfused computation on the original inputs.
     @staticmethod
-    def try_mistral_mla_query(
+    def mistral_mla_query(
         query: torch.Tensor,
         log_positions: torch.Tensor,
         weight: torch.Tensor,
@@ -74,13 +76,13 @@ class BaseDeviceAdaptor:
         raise NotImplementedError("Mistral Large 4 MLA query fusion requires an Ascend 950 (A5) device.")
 
     @staticmethod
-    def try_mistral_mla_key_rope(
+    def mistral_mla_key_rope(
         kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
     ) -> torch.Tensor | None:
         raise NotImplementedError("Mistral Large 4 MLA key RoPE fusion requires an Ascend 950 (A5) device.")
 
     @staticmethod
-    def try_mistral_indexer_query(
+    def mistral_indexer_query(
         query: torch.Tensor,
         weights: torch.Tensor,
         log_positions: torch.Tensor,
@@ -1188,7 +1190,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
 
     @staticmethod
-    def try_mistral_mla_query(
+    def mistral_mla_query(
         query: torch.Tensor,
         log_positions: torch.Tensor,
         weight: torch.Tensor,
@@ -1201,7 +1203,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
 
     @staticmethod
-    def try_mistral_mla_key_rope(
+    def mistral_mla_key_rope(
         kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
     ) -> torch.Tensor | None:
         from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
@@ -1209,7 +1211,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return try_slice_k_rope(kv, cos, sin)
 
     @staticmethod
-    def try_mistral_indexer_query(
+    def mistral_indexer_query(
         query: torch.Tensor,
         weights: torch.Tensor,
         log_positions: torch.Tensor,
