@@ -20,6 +20,7 @@ Record model root, resolved quantization, both code revisions, dataset and split
 
 - For naming, documentation and test moves, verify that production behavior is unchanged and confirm the same pytest cases still collect. Distinguish collection from execution. A renamed JIT kernel warrants a targeted NPU compile and replay smoke when hardware is available. Skip full AIME or GPQA for mechanical changes alone.
 - For changes to arithmetic, rounding, guards, layout handling or dispatch, run the affected operator against an independent reference on the target NPU. Cover supported layouts, fallback inputs and changed-input graph replay where applicable. Add a matched model precision run when model-visible behavior may change.
+- For a fused-or-native interface, test that a fused result skips the callback, a declined fusion runs it exactly once, and compilation or launch errors propagate. Verify the fallback result against the native reference. For a guard that protects tensor layout, vary cosine and sine independently while keeping their shapes and dtypes fixed.
 - Keep shared fixtures and references together. When consolidating test modules, preserve coverage and update CI selectors, timing entries and documented pytest paths that reference moved cases.
 
 ## Keep fixtures and CI checks aligned
@@ -34,4 +35,5 @@ Return artifact paths, final or partial counts and scores, and any blocked or un
 
 - For a layout regression, change the stride while preserving logical tensor dimensions and the shapes of associated metadata. Verify output parity and prove the intended dispatch or fallback branch actually ran. Where practical, show the regression fails when the fix is removed.
 - When a fused producer feeds another operator, check the tensor shape, dtype, stride and layout at their boundary. Compare the actual downstream output with a reference. Treat any proposed reshape, normalization or cast as a separate numeric change.
+- For startup restrictions, exercise the real configuration entry point with representative supported and unsupported hardware profiles and an unrelated model. Where the same model has standalone and wrapped entry points, cover both. A passing mocked startup check establishes the policy, while a successful device smoke establishes that the runtime can start and serve.
 - For graph replay, change values or sequence lengths while keeping captured shapes compatible so stale metadata can be detected. Record collected, executed and skipped test counts separately.

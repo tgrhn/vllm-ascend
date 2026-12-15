@@ -9,6 +9,7 @@ Review the exact PR head and base. Match each claim to execution evidence and di
 ## Review Triton changes
 
 - Check pointer naming and wrapper/kernel naming, then trace each wrapper guard to a kernel precondition or a caller guarantee. For dtype or rounding suggestions, compare intermediate values and dtypes with the reference before accepting a rewrite.
+- Separate a guard required by pointer arithmetic from a redundant caller check. Read the wrapper, kernel, and all producers. For any removed layout check, cite the enforcing caller or the kernel's supported strides. Require evidence that valid but ineligible inputs use the native path and kernel errors remain visible.
 - Verify that operator docs retain their own validation results and reproduction commands. If tests move, check for stale paths and confirm collection still covers the original cases.
 - Reply in each inline review thread when authorized. State the change and commit or explain the invariant being preserved. Report the checks actually performed, including when only collection was verified.
 
@@ -17,6 +18,7 @@ Return actionable findings, evidence links, pending checks and concise reviewer-
 ## Review boundaries and diagnose CI
 
 - Flag adapter-specific branches, architecture names and dynamically injected markers in shared code. Ask for a behavior-based interface with a clear default and fallback. Verify target and draft callers independently if they share runner policy.
+- Review startup policy separately from optional fusion eligibility. Prefer an existing hardware capability that matches the required behavior, and verify the adaptor implements it on every admitted profile. Check that any startup rejection happens before dependent initialization and that the error describes the supported configuration.
 - Recheck review findings against the current head, verified upstream main pin and release tag. Verify the relevant import and registration and whether the intended regression executes. Record the evidence in the specific thread before closing it.
 - Inspect the workflow and the first failing step. A source-snapshot rebase or selection failure can skip CPU and NPU jobs even when lint passes. Reproduce the workflow's checkout and rebase against its exact base SHA, verify the final diff after resolving conflicts, and confirm which jobs actually start after triggering CI. Report CODEOWNERS separately.
 - Before publishing, verify the configured author and sign-off against the contributor's established identity. Preserve contributor attribution and use a lease for any authorized rewrite. Keep release notes and configuration docs aligned with current feature scope.

@@ -28,5 +28,6 @@ Return the workload manifest, traces, before/after table, correctness evidence a
 
 ## Qualify dispatch thresholds
 
+- When a dispatch refactor moves the fallback or narrows a guard, verify which path ran before comparing performance. Include the expected fused workload and a valid input that should fall back. Measure host wrapper or dispatch cost separately from device kernel and graph-replay time.
 - Measure the full wrapper and relevant operator sequence at typical sizes, the dispatch boundary and the first fallback size. Include graph replay when it is the production path. Record the fallback decision and correctness alongside timing.
 - Claim operator-level improvement from operator measurements and serving improvement from matched serving measurements. Check whether surrounding casts, copies or metadata preparation offset a faster kernel.
