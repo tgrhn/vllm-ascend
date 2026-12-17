@@ -16,7 +16,6 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
-from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -24,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn.functional as F
 import torch_npu
+from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device import utils as device_utils
@@ -32,7 +33,9 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.device.mla_config import IndexerQueryConfig, MLAKeyConfig, MLAQueryConfig, SSMaxParams
 from vllm_ascend.device.paged_mla_cache_read import try_load_strided_mla_cache
+from vllm_ascend.ops.indexer_rope import apply_indexer_rope
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
@@ -56,6 +59,16 @@ else:
     triton_q_rms = None  # type: ignore
 
 
+def _ssmax_scale(
+    query: torch.Tensor, log_positions: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    # Match SSMaxScaling.forward, including rounding after each operation.
+    scale = (
+        log_positions.to(query.dtype)[:, None, None] * weight.to(query.dtype)[:, None] + bias.to(query.dtype)[:, None]
+    )
+    return query * scale
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
 
@@ -66,36 +79,52 @@ class BaseDeviceAdaptor:
     @staticmethod
     def mistral_mla_query(
         query: torch.Tensor,
-        log_positions: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor,
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
-        fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+        ssmax: SSMaxParams | None,
+        config: MLAQueryConfig,
+        *,
+        decode_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        raise NotImplementedError("Mistral Large 4 MLA query fusion requires an Ascend 950 (A5) device.")
+        """Rotate the projected Q tail in place before SSMax, then split the two lanes."""
+        rotate = config.use_rope and cos is not None and sin is not None
+        nope_dim = query.shape[-1] - config.rope_dim if config.use_rope else query.shape[-1]
+        if not config.use_rope:
+            # NoPE projections contain content only. Keep the padded output lane for SFA.
+            query = F.pad(query, (0, config.rope_dim))
+        elif rotate:
+            rope = query[..., nope_dim:]
+            query[..., nope_dim:] = torch_npu.npu_interleave_rope(rope.unsqueeze(2), cos, sin).squeeze(2)
+        if ssmax is not None:
+            query = _ssmax_scale(query, *ssmax)
+        nope, pe = query.split([nope_dim, config.rope_dim], dim=-1)
+        return nope, pe.contiguous() if rotate else pe
 
     @staticmethod
-    def mistral_mla_key_rope(
+    def mla_key_rope(
         kv: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        fallback: Callable[[], torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        config: MLAKeyConfig,
+        *,
+        decode_only: bool,
     ) -> torch.Tensor:
-        raise NotImplementedError("Mistral Large 4 MLA key RoPE fusion requires an Ascend 950 (A5) device.")
+        """Return the rotated KV tail in split-half order for cache packing."""
+        return torch_npu.npu_interleave_rope(kv[..., config.kv_lora_rank :], cos, sin)
 
     @staticmethod
     def mistral_indexer_query(
         query: torch.Tensor,
-        weights: torch.Tensor,
-        log_positions: torch.Tensor,
-        scale_weight: torch.Tensor,
-        scale_bias: torch.Tensor,
+        weights: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        raise NotImplementedError("Mistral Large 4 indexer query fusion requires an Ascend 950 (A5) device.")
+        ssmax: SSMaxParams | None,
+        config: IndexerQueryConfig,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Scale before rotating the leading lanes. Overlapped Q has no scoring weights yet."""
+        if ssmax is not None:
+            query = _ssmax_scale(query, *ssmax)
+        return apply_indexer_rope(query, cos, sin, config.rope_dim, is_neox_style=False), weights
 
     @staticmethod
     def get_indexer_metadata_op():
@@ -1225,45 +1254,69 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
     def mistral_mla_query(
         query: torch.Tensor,
-        log_positions: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor,
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
-        fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+        ssmax: SSMaxParams | None,
+        config: MLAQueryConfig,
+        *,
+        decode_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
+        if decode_only and config.use_rope and config.rope_dim == 64 and query.shape[-1] == 128 and ssmax is not None:
+            from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 
-        fused = try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
-        return fallback() if fused is None else fused
+            fused = try_ssmax_split_rope(query, *ssmax, cos, sin)
+            if fused is not None:
+                return fused
+        return BaseDeviceAdaptor.mistral_mla_query(query, cos, sin, ssmax, config, decode_only=decode_only)
 
     @staticmethod
-    def mistral_mla_key_rope(
+    def mla_key_rope(
         kv: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        fallback: Callable[[], torch.Tensor],
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        config: MLAKeyConfig,
+        *,
+        decode_only: bool,
     ) -> torch.Tensor:
-        from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
+        # Eager dispatch costs more than native rotation.
+        if (
+            config.mistral_rope
+            and decode_only
+            and config.kv_lora_rank == 512
+            and kv.shape[1:] == (1, 1, 576)
+            and config.cache_dtype == torch.float8_e4m3fn
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+        ):
+            from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
 
-        fused = try_slice_k_rope(kv, cos, sin)
-        return fallback() if fused is None else fused
+            fused = try_slice_k_rope(kv, cos, sin)
+            if fused is not None:
+                return fused
+        return BaseDeviceAdaptor.mla_key_rope(kv, cos, sin, config, decode_only=decode_only)
 
     @staticmethod
     def mistral_indexer_query(
         query: torch.Tensor,
-        weights: torch.Tensor,
-        log_positions: torch.Tensor,
-        scale_weight: torch.Tensor,
-        scale_bias: torch.Tensor,
+        weights: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
+        ssmax: SSMaxParams | None,
+        config: IndexerQueryConfig,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if (
+            weights is not None
+            and ssmax is not None
+            and config.cache_dtype == torch.float8_e4m3fn
+            and config.rope_dim == 64
+            and not config.context_parallel
+            and not config.ssmax_fused
+        ):
+            from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
 
-        fused = try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
-        return fallback() if fused is None else fused
+            fused = try_fused_indexer_query(query, weights, *ssmax, cos, sin)
+            if fused is not None:
+                return fused
+        return BaseDeviceAdaptor.mistral_indexer_query(query, weights, cos, sin, ssmax, config)
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":

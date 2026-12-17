@@ -6,13 +6,14 @@ import ast
 import sys
 from enum import Enum
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
 from vllm_ascend.device import device_op
+from vllm_ascend.device.mla_config import IndexerQueryConfig, MLAKeyConfig, MLAQueryConfig, SSMaxParams
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -47,53 +48,49 @@ def load_method(relative, class_name, method_name, scope):
         ({"cache_dtype": torch.int8}, False),
     ],
 )
-def test_key_fusion_dispatch(overrides, eligible):
+def test_key_fusion_dispatch(monkeypatch, overrides, eligible):
     mode = overrides.get("mode", GraphMode.FULL)
-    use_rope = overrides.get("use_rope", True)
-    latent_dim = overrides.get("latent_dim", 512)
-    rope_dim = overrides.get("rope_dim", 64)
-    cache_dtype = overrides.get("cache_dtype", torch.float8_e4m3fn)
-    fuse_rope = Mock()
-    select_fusion = load_method(
-        "vllm_ascend/models/mistral_large4/model.py",
-        "AscendMistralMLAAttention",
-        "_select_k_rope_fusion",
-        {
-            "torch": torch,
-            "DeviceOperator": SimpleNamespace(mistral_mla_key_rope=fuse_rope),
-            "get_forward_context": lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
-            "CUDAGraphMode": GraphMode,
-        },
+    rank = overrides.get("latent_dim", 512)
+    dim = overrides.get("rope_dim", 64)
+    kv = torch.zeros(2, 1, 1, rank + dim, dtype=torch.bfloat16)
+    table = torch.ones(2, 1, 1, dim, dtype=kv.dtype)
+    kernel = Mock(return_value=table)
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.triton.mistral.mla_k_rope", SimpleNamespace(try_slice_k_rope=kernel)
     )
-    adapter = SimpleNamespace(
-        spec=SimpleNamespace(use_rope=use_rope), kv_lora_rank=latent_dim, qk_rope_head_dim=rope_dim
+    monkeypatch.setattr(device_op, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=mode))
+    monkeypatch.setattr(device_op, "CUDAGraphMode", GraphMode)
+    monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", lambda x, *_: x, raising=False)
+    from vllm_ascend.attention import sfa_v1
+
+    monkeypatch.setattr(sfa_v1, "DeviceOperator", device_op.A5DeviceAdaptor)
+    monkeypatch.setattr(device_op.torch_npu, "npu_rms_norm", lambda x, *a, **kw: (x.contiguous(), None), raising=False)
+    monkeypatch.setattr(
+        device_op.torch_npu,
+        "npu_dynamic_block_quant",
+        lambda x, **kw: (x.to(kw["dst_type"]), torch.ones(2, 1, rank // 128)),
+        raising=False,
+    )
+    impl = SimpleNamespace(
+        kv_lora_rank=rank,
+        qk_rope_head_dim=dim,
+        num_kv_heads=1,
+        enable_sparse_sfa_c8=True,
+        enable_sparse_sfa_turboquant=False,
+        kv_a_layernorm=SimpleNamespace(weight=torch.ones(rank), variance_epsilon=1e-5),
+        c8_cache_dtype=overrides.get("cache_dtype", torch.float8_e4m3fn),
+        sfa_qsfa_tile_size=128,
+        mla_key_config=MLAKeyConfig(
+            rank, overrides.get("cache_dtype", torch.float8_e4m3fn), mistral_rope=bool(overrides.get("use_rope", True))
+        ),
+        use_rope=overrides.get("use_rope") is not False,
     )
     metadata = SimpleNamespace(
         num_prefills=overrides.get("prefills", 0), num_decode_tokens=overrides.get("decode_tokens", 1)
     )
-
-    prepare_kv = Mock(return_value=("key", "content"))
-    caller = load_method(
-        "vllm_ascend/attention/sfa_v1.py",
-        "AscendSFAImpl",
-        "_exec_kv_local",
-        {"torch": torch, "M": object, "custom_kv_rmsnorm_rope": prepare_kv},
-    )
-    impl = SimpleNamespace(
-        select_k_rope_fusion_hook=MethodType(select_fusion, adapter) if use_rope is not None else None,
-        kv_lora_rank=latent_dim,
-        qk_rope_head_dim=rope_dim,
-        num_kv_heads=1,
-        enable_sparse_sfa_c8=True,
-        enable_sparse_sfa_turboquant=False,
-        kv_a_layernorm=SimpleNamespace(weight=torch.ones(latent_dim), variance_epsilon=1e-5),
-        c8_cache_dtype=cache_dtype,
-        sfa_qsfa_tile_size=128,
-        use_rope=use_rope is not False,
-    )
-    kv = torch.zeros(1, latent_dim + rope_dim)
-    assert caller(impl, kv, None, None, (), torch.zeros(1), metadata) == ("key", "content")
-    assert prepare_kv.call_args.kwargs["fused_k_rope"] is (fuse_rope if eligible else None)
+    result, _, _ = sfa_v1.AscendSFAImpl._exec_kv_local(impl, kv, table, table, (), torch.zeros(2), metadata)
+    assert kernel.call_count == int(eligible)
+    torch.testing.assert_close(result.view(kv.dtype), table if eligible else kv[..., rank:])
 
 
 @pytest.mark.parametrize("use_rope,shares_kv", [(True, False), (False, False), (True, True)])
@@ -137,102 +134,115 @@ def test_mistral_native_inputs(use_rope, shares_kv):
         (1, False, True, torch.float8_e4m3fn, 64, "fused", False),
     ],
 )
-def test_indexer_default_preserves_existing_eligibility(dcp, pcp, sparse, cache_dtype, rope_dim, ssmax_kind, expected):
-    class Backend:
-        def __init__(self, _indexer, dimension):
-            self.enable_sparse_li_c8 = sparse
-            self.c8_k_cache_dtype = cache_dtype
-            self.qk_rope_head_dim = dimension
-            self.use_pcp = pcp
-
-    relative = "vllm_ascend/models/mistral_large4/model.py"
-    tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
-    cls = next(
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendMistralIndexerBackend"
+def test_indexer_default_preserves_existing_eligibility(
+    monkeypatch, dcp, pcp, sparse, cache_dtype, rope_dim, ssmax_kind, expected
+):
+    kernel = Mock(return_value=None)
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.triton.mistral.indexer_q", SimpleNamespace(try_fused_indexer_query=kernel)
     )
-    cls.bases = [ast.Name(id="Backend", ctx=ast.Load())]
-    cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"]
-    cls.decorator_list = []
-    scope = {
-        "Backend": Backend,
-        "AscendMistralIndexer": object,
-        "torch": torch,
-        "get_current_vllm_config": lambda: SimpleNamespace(
-            parallel_config=SimpleNamespace(decode_context_parallel_size=dcp)
-        ),
-    }
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), relative, "exec"), scope)
-    ssmax = None if ssmax_kind == "none" else SimpleNamespace(fused=ssmax_kind == "fused")
-    backend = scope["AscendMistralIndexerBackend"](
-        SimpleNamespace(q_input_norm=None, ssmax=ssmax, indexer_use_rope=True), rope_dim
+    monkeypatch.setattr(device_op, "apply_indexer_rope", lambda x, *a, **kw: x + 1)
+    q = torch.ones(3, 32, 128)
+    weights = torch.ones(3, 32)
+    scale = None if ssmax_kind == "none" else torch.ones(32)
+    config = IndexerQueryConfig(
+        rope_dim, cache_dtype if sparse else None, context_parallel=pcp or dcp > 1, ssmax_fused=ssmax_kind == "fused"
     )
-    assert backend._enable_indexer_query_fusion is expected
+    params = SSMaxParams(torch.ones(3), scale, scale) if scale is not None else None
+    actual, returned = device_op.A5DeviceAdaptor.mistral_indexer_query(q, weights, q, q, params, config)
+    assert kernel.call_count == int(expected)
+    assert returned is weights
+    torch.testing.assert_close(actual, q + (1 if scale is None else 2))
 
 
-def test_indexer_falls_back_when_device_declines_fusion():
-    fused = Mock(side_effect=lambda *args: args[-1]())
-    relative = "vllm_ascend/models/mistral_large4/model.py"
-    project = load_method(
-        relative,
-        "AscendMistralIndexerBackend",
-        "_project_query_and_weights",
-        {"torch": torch, "DeviceOperator": SimpleNamespace(mistral_indexer_query=fused)},
+@pytest.mark.parametrize("module", ["mla_q", "mla_k_rope", "indexer_q"])
+def test_mistral_device_operator_dispatch(monkeypatch, module):
+    q = torch.ones(2, 32, 128)
+    logs = torch.ones(2)
+    scale = torch.ones(32)
+    table = torch.ones(2, 1, 1, 64)
+    weights = torch.ones(2, 32)
+    monkeypatch.setattr(
+        device_op, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=GraphMode.FULL)
     )
-    query = torch.zeros(3, 32, 128)
-    weights = torch.zeros(3, 32)
-    logs = torch.arange(3, dtype=torch.float32)
-    scaled = query + 1
-    rotated = scaled + 1
-    backend = SimpleNamespace(
-        _enable_indexer_query_fusion=True,
-        ssmax=Mock(return_value=scaled),
-        log_positions=logs,
-        _step_log_positions=Mock(return_value=logs),
-        q_input_norm=lambda x: x,
-        wq_b=lambda x: (query.flatten(1), None),
-        n_head=32,
-        head_dim=128,
-        apply_indexer_rope=Mock(return_value=rotated),
-    )
-    scale = load_method(relative, "AscendMistralIndexerBackend", "_scale_indexer_query", {"torch": torch})
-    backend._scale_indexer_query = MethodType(scale, backend)
-
-    actual, actual_weights = project(backend, query, query, query, query, weights)
-
-    fused.assert_called_once()
-    backend.ssmax.assert_called_once()
-    assert backend.ssmax.call_args.args[1] is logs
-    backend.apply_indexer_rope.assert_called_once_with(scaled, query, query)
-    assert actual is rotated
-    assert actual_weights is weights
-
-
-@pytest.mark.parametrize(
-    "method,module,wrapper,arg_count",
-    [
-        ("mistral_mla_query", "mla_q", "try_ssmax_split_rope", 6),
-        ("mistral_mla_key_rope", "mla_k_rope", "try_slice_k_rope", 3),
-        ("mistral_indexer_query", "indexer_q", "try_fused_indexer_query", 7),
-    ],
-)
-def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, arg_count):
-    args = tuple(object() for _ in range(arg_count))
-    fallback = Mock(return_value=object())
-    for adaptor in (device_op.BaseDeviceAdaptor, device_op.Ascend310PDeviceAdaptor):
-        with pytest.raises(NotImplementedError, match="requires an Ascend 950"):
-            getattr(adaptor, method)(*args, fallback)
+    monkeypatch.setattr(device_op, "CUDAGraphMode", GraphMode)
+    monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", lambda x, *_: x + 1, raising=False)
+    monkeypatch.setattr(device_op, "apply_indexer_rope", lambda x, *a, **kw: x + 1)
+    params = SSMaxParams(logs, scale, scale)
+    if module == "mla_q":
+        method, wrapper = "mistral_mla_query", "try_ssmax_split_rope"
+        kernel_args = (q, logs, scale, scale, table, table)
+        args = (q, table, table, params, MLAQueryConfig(64, use_rope=True))
+        opts = dict(decode_only=True)
+        expected = (torch.full_like(q[..., :64], 2), torch.full_like(q[..., :64], 4))
+    elif module == "mla_k_rope":
+        method, wrapper = "mla_key_rope", "try_slice_k_rope"
+        kernel_args = (torch.zeros(2, 1, 1, 576), table, table)
+        args = (*kernel_args, MLAKeyConfig(512, torch.float8_e4m3fn, mistral_rope=True))
+        opts = dict(decode_only=True)
+        expected = table
+    else:
+        method, wrapper = "mistral_indexer_query", "try_fused_indexer_query"
+        kernel_args = (q, weights, logs, scale, scale, table, table)
+        args = (
+            q,
+            weights,
+            table,
+            table,
+            params,
+            IndexerQueryConfig(64, torch.float8_e4m3fn, context_parallel=False, ssmax_fused=False),
+        )
+        opts = {}
+        expected = (q * 3, weights)
 
     fused = object()
     kernel = Mock(side_effect=[fused, None, RuntimeError("kernel failed")])
-    monkeypatch.setattr(device_op, "HAS_TRITON", False)
     monkeypatch.setitem(sys.modules, f"vllm_ascend.ops.triton.mistral.{module}", SimpleNamespace(**{wrapper: kernel}))
-
+    for adaptor in (device_op.BaseDeviceAdaptor, device_op.Ascend310PDeviceAdaptor):
+        torch.testing.assert_close(getattr(adaptor, method)(args[0].clone(), *args[1:], **opts), expected)
+    kernel.assert_not_called()
     execute = getattr(device_op.A5DeviceAdaptor, method)
-    assert execute(*args, fallback) is fused
-    fallback.assert_not_called()
-    kernel.assert_called_once_with(*args)
-    assert execute(*args, fallback) is fallback.return_value
-    fallback.assert_called_once_with()
+    if module == "indexer_q":
+        torch.testing.assert_close(execute(q, None, *args[2:], **opts), (q * 3, None))
+        kernel.assert_not_called()
+    assert execute(*args, **opts) is fused
+    kernel.assert_called_once_with(*kernel_args)
+    torch.testing.assert_close(execute(*args, **opts), expected)
     with pytest.raises(RuntimeError, match="kernel failed"):
-        execute(*args, fallback)
-    fallback.assert_called_once_with()
+        execute(*args, **opts)
+
+
+@pytest.mark.parametrize("weighted", [True, False])
+@pytest.mark.parametrize("rope_dim", [0, 4])
+def test_indexer_scale_before_interleaved_rotation(monkeypatch, weighted, rope_dim):
+    from vllm_ascend.ops import indexer_rope
+
+    monkeypatch.setattr(indexer_rope, "HAS_TRITON", False)
+
+    def rotate(x, cos, sin):
+        return torch.cat((-x[..., 1::2], x[..., ::2]), dim=-1)
+
+    monkeypatch.setattr(indexer_rope.torch_npu, "npu_interleave_rope", rotate, raising=False)
+    q = torch.arange(24).reshape(2, 2, 6).bfloat16()
+    scores = torch.ones(2, 8)[:, -2:] if weighted else None
+    logs, slope, bias = torch.tensor([0.7, 1.1]), torch.tensor([0.3, 1.3]), torch.tensor([1.1, -0.2])
+    table = torch.zeros(2, 1, 1, 4)
+    config = IndexerQueryConfig(rope_dim, torch.float8_e4m3fn, context_parallel=False, ssmax_fused=False)
+    result, packed = device_op.A5DeviceAdaptor.mistral_indexer_query(
+        q, scores, table, table, SSMaxParams(logs, slope, bias), config
+    )
+    expected = q * (logs.bfloat16()[:, None] * slope.bfloat16() + bias.bfloat16()).unsqueeze(-1)
+    if rope_dim:
+        expected[..., :4] = expected[..., [1, 0, 3, 2]] * torch.tensor([-1, 1, -1, 1])
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    assert packed is scores
+
+
+@pytest.mark.parametrize("use_rope", [True, False])
+@pytest.mark.parametrize("width", [96, 128])
+def test_missing_tables_do_not_imply_nope(use_rope, width):
+    q = torch.arange(2 * width).reshape(2, 1, width).bfloat16()
+    config = MLAQueryConfig(64, use_rope=use_rope)
+    content, pe = device_op.BaseDeviceAdaptor.mistral_mla_query(q, None, None, None, config, decode_only=False)
+    torch.testing.assert_close(content, q[..., :-64] if use_rope else q)
+    torch.testing.assert_close(pe, q[..., -64:] if use_rope else torch.zeros_like(q[..., -64:]))

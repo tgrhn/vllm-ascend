@@ -642,83 +642,40 @@ def test_prepare_leaves_the_shared_module_names_alone():
     assert indexer.n_head == 32
 
 
-def test_ssmax_refuses_to_run_unscaled():
-    """Without log positions the query would go unscaled, which is silent."""
-    backend = ml4.AscendMistralIndexerBackend.__new__(ml4.AscendMistralIndexerBackend)
-    backend.n_head, backend.head_dim = 2, 4
-    backend.q_input_norm = lambda x: x
-    backend.wq_b = lambda x: (torch.zeros(x.shape[0], 8),)
-    backend.ssmax = lambda q, log_pos: q
-    backend.log_positions = None
-
-    with pytest.raises(RuntimeError, match="log"):
-        backend.mistral_q(torch.zeros(3, 16))
-
-
-def test_ssmax_is_applied_after_wq_b_with_the_step_log_positions():
-    seen = {}
-
-    def _ssmax(q, log_positions):
-        seen["log_positions"] = log_positions
-        return q * 2
-
+@pytest.mark.parametrize("weighted", [True, False])
+@pytest.mark.parametrize("positions", [None, 2, 3, 4])
+def test_indexer_query_step_positions(weighted, positions):
     backend = ml4.AscendMistralIndexerBackend.__new__(ml4.AscendMistralIndexerBackend)
     backend.n_head, backend.head_dim = 2, 4
     backend.q_input_norm = lambda x: x + 1
-    backend.wq_b = lambda x: (torch.ones(x.shape[0], 8),)
-    backend.ssmax = _ssmax
-    log_positions = torch.tensor([0.0, 0.7, 1.1])
-    backend.log_positions = log_positions
+    backend.wq_b = lambda x: (x * 2,)
+    backend.ssmax = SimpleNamespace(s=torch.ones(2), b=torch.ones(2), fused=False)
+    backend.log_positions = torch.arange(positions, dtype=torch.float32) if positions is not None else None
+    backend.qk_rope_head_dim = 0
+    backend.query_config = ml4.IndexerQueryConfig(0, None, context_parallel=False, ssmax_fused=False)
+    x = torch.zeros(3, 8)
+    scores = torch.ones(3, 2)
 
-    q = backend.mistral_q(torch.zeros(3, 16))
+    def project():
+        if weighted:
+            q, returned = backend._project_query_and_weights(x, x, x, x, scores)
+            assert returned is scores
+            return q
+        return backend.project_query(x, x, x, x)
 
-    assert q.shape == (3, 2, 4)
-    assert torch.equal(q, torch.full((3, 2, 4), 2.0))
-    assert seen["log_positions"] is log_positions
-
-
-def test_ssmax_drops_the_graph_padding_the_hook_delivers():
-    """Under PIECEWISE the buffer is padded while the query is not."""
-    seen = {}
-
-    def _ssmax(q, log_positions):
-        seen["log_positions"] = log_positions
-        return q
-
-    backend = ml4.AscendMistralIndexerBackend.__new__(ml4.AscendMistralIndexerBackend)
-    backend.n_head, backend.head_dim = 2, 4
-    backend.q_input_norm = lambda x: x
-    backend.wq_b = lambda x: (torch.ones(x.shape[0], 8),)
-    backend.ssmax = _ssmax
-    # Captured at 4 tokens, scheduled 3: the padded tail must not reach SSMax.
-    backend.log_positions = torch.tensor([0.0, 0.7, 1.1, 0.0])
-
-    assert backend.mistral_q(torch.zeros(3, 16)).shape == (3, 2, 4)
-    assert torch.equal(seen["log_positions"], torch.tensor([0.0, 0.7, 1.1]))
-
-
-def test_ssmax_refuses_a_buffer_shorter_than_the_query():
-    """Trimming the query to it instead would scale the wrong tokens."""
-    backend = ml4.AscendMistralIndexerBackend.__new__(ml4.AscendMistralIndexerBackend)
-    backend.n_head, backend.head_dim = 2, 4
-    backend.q_input_norm = lambda x: x
-    backend.wq_b = lambda x: (torch.ones(x.shape[0], 8),)
-    backend.ssmax = lambda q, log_pos: q
-    backend.log_positions = torch.tensor([0.0, 0.7])
-
-    with pytest.raises(RuntimeError, match="3 tokens but SSMax"):
-        backend.mistral_q(torch.zeros(3, 16))
-
-
-def test_a_model_without_ssmax_needs_no_log_positions():
-    backend = ml4.AscendMistralIndexerBackend.__new__(ml4.AscendMistralIndexerBackend)
-    backend.n_head, backend.head_dim = 2, 4
-    backend.q_input_norm = lambda x: x
-    backend.wq_b = lambda x: (torch.ones(x.shape[0], 8),)
+    if positions is None or positions < 3:
+        with pytest.raises(RuntimeError, match="log" if positions is None else "3 tokens but SSMax"):
+            project()
+    else:
+        expected = torch.tensor([2.0, 4.0, 6.0]).view(3, 1, 1).expand(3, 2, 4)
+        config = backend.query_config
+        torch.testing.assert_close(project(), expected)
+        backend.log_positions = backend.log_positions + 1
+        torch.testing.assert_close(project(), expected + 2)
+        assert backend.query_config is config
     backend.ssmax = None
     backend.log_positions = None
-
-    assert backend.mistral_q(torch.zeros(3, 16)).shape == (3, 2, 4)
+    torch.testing.assert_close(project(), torch.full((3, 2, 4), 2.0))
 
 
 @pytest.mark.parametrize("use_rope,scaled", [(True, True), (True, False), (False, True), (False, False)])
@@ -750,11 +707,14 @@ def test_target_query_preserves_upstream_rope_then_ssmax_rounding(monkeypatch, u
 
     weights = torch.zeros(heads, content_dim, rank, dtype=query.dtype)
     weights[..., :content_dim] = torch.eye(content_dim, dtype=query.dtype)
-    impl = SimpleNamespace(W_UK_T=weights, rope_single=rotate)
+    impl = SimpleNamespace(W_UK_T=weights)
+    monkeypatch.setattr(
+        sfa_v1.torch_npu, "npu_interleave_rope", lambda x, c, s: rotate(x.squeeze(2), c, s).unsqueeze(2), raising=False
+    )
     adapter = SimpleNamespace(
         spec=SimpleNamespace(use_rope=use_rope),
         qk_head_dim=128,
-        qk_nope_head_dim=content_dim,
+        query_config=ml4.MLAQueryConfig(64, use_rope=use_rope),
         qk_rope_head_dim=64,
         num_local_heads=heads,
         ssmax=scaling,
@@ -786,39 +746,37 @@ def test_target_query_preserves_upstream_rope_then_ssmax_rounding(monkeypatch, u
         assert actual_rope.is_contiguous()
 
 
-@pytest.mark.parametrize("accepts_fusion", [True, False])
-def test_target_query_uses_device_operator_and_retains_native_fallback(monkeypatch, accepts_fusion):
+@pytest.mark.parametrize("decode_only", [True, False])
+def test_target_query_always_uses_device_operator(monkeypatch, decode_only):
     query = torch.zeros(2, 128)
     log_positions = torch.tensor([0.5, 1.5, 0.0])
     adapter = SimpleNamespace(
         spec=SimpleNamespace(use_rope=True),
         num_local_heads=1,
         qk_head_dim=128,
-        qk_nope_head_dim=64,
-        qk_rope_head_dim=64,
+        query_config=ml4.MLAQueryConfig(64, use_rope=True),
         ssmax=Mock(side_effect=lambda q, _: q + 1, s=torch.ones(1), b=torch.zeros(1)),
         _query_log_positions=log_positions,
     )
     fused = (torch.full((2, 1, 64), 2.0), torch.full((2, 1, 64), 3.0))
-    dispatch = Mock(side_effect=lambda *args: fused if accepts_fusion else args[-1]())
+    dispatch = Mock(return_value=fused)
     monkeypatch.setattr(ml4, "DeviceOperator", SimpleNamespace(mistral_mla_query=dispatch))
 
-    q_nope, q_pe = ml4.AscendMistralMLAAttention._prepare_sfa_query(adapter, query, None, None, True)
+    q_nope, q_pe = ml4.AscendMistralMLAAttention._prepare_sfa_query(adapter, query, None, None, decode_only)
 
     args = dispatch.call_args.args
     torch.testing.assert_close(args[0], query.view(2, 1, 128))
-    torch.testing.assert_close(args[1], log_positions[:2])
-    assert args[2] is adapter.ssmax.s and args[3] is adapter.ssmax.b
-    if accepts_fusion:
-        assert q_nope is fused[0] and q_pe is fused[1]
-        adapter.ssmax.assert_not_called()
-    else:
-        torch.testing.assert_close(q_nope, torch.ones_like(q_nope))
-        torch.testing.assert_close(q_pe, torch.ones_like(q_pe))
+    params = args[3]
+    torch.testing.assert_close(params.log_positions, log_positions[:2])
+    assert params.weight is adapter.ssmax.s and params.bias is adapter.ssmax.b
+    assert args[4] is adapter.query_config
+    assert dispatch.call_args.kwargs["decode_only"] == decode_only
+    assert q_nope is fused[0] and q_pe is fused[1]
+    adapter.ssmax.assert_not_called()
 
     adapter._query_log_positions = log_positions[:1]
     with pytest.raises(RuntimeError, match="2 tokens but SSMax"):
-        ml4.AscendMistralMLAAttention._prepare_sfa_query(adapter, query, None, None, True)
+        ml4.AscendMistralMLAAttention._prepare_sfa_query(adapter, query, None, None, decode_only)
     assert dispatch.call_count == 1
 
 
@@ -843,8 +801,10 @@ def test_indexer_uses_interleaved_rope_or_bypasses_it_for_both_q_and_k(monkeypat
         return torch.cat((x[..., :rope_dim] + 1, x[..., rope_dim:]), dim=-1)
 
     monkeypatch.setattr(indexer.AscendSFAIndexerBackend, "__init__", init_backend)
-    monkeypatch.setattr(indexer, "HAS_TRITON", True)
-    monkeypatch.setattr(indexer, "rope_forward_triton_siso", fake_rope, raising=False)
+    from vllm_ascend.ops import indexer_rope
+
+    monkeypatch.setattr(indexer_rope, "HAS_TRITON", True)
+    monkeypatch.setattr(indexer_rope, "rope_forward_triton_siso", fake_rope, raising=False)
     upstream = SimpleNamespace(indexer_use_rope=use_rope, q_input_norm=lambda x: x, ssmax=None)
     backend = ml4.AscendMistralIndexerBackend(upstream, 4)
     x = torch.arange(16).reshape(2, 8)
@@ -866,7 +826,9 @@ def test_nontriton_indexer_restores_interleaved_cache_layout(monkeypatch):
     def split_half_rope(x, cos, sin):
         return torch.cat((-x[..., 1::2], x[..., 0::2]), dim=-1)
 
-    monkeypatch.setattr(indexer, "HAS_TRITON", False)
+    from vllm_ascend.ops import indexer_rope
+
+    monkeypatch.setattr(indexer_rope, "HAS_TRITON", False)
     monkeypatch.setattr(indexer.torch_npu, "npu_interleave_rope", split_half_rope)
     backend = SimpleNamespace(qk_rope_head_dim=4, head_dim=6, is_rope_neox_style=False)
     x = torch.tensor([[[1, 2, 3, 4, 5, 6]]])

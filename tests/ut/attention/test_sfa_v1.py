@@ -36,6 +36,7 @@ from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_pac
 from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.device.mla_config import MLAKeyConfig
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
@@ -692,8 +693,8 @@ class TestAscendSFAKPathFusion(TestBase):
         self.assertIs(first_slots, second_slots)
 
     @patch("vllm_ascend.attention.indexer.DeviceOperator.indexer_select_post_process")
-    @patch("vllm_ascend.attention.indexer.HAS_TRITON", True)
-    @patch("vllm_ascend.attention.indexer.rope_forward_triton_siso", side_effect=lambda x, *a, **k: x)
+    @patch("vllm_ascend.ops.indexer_rope.HAS_TRITON", True)
+    @patch("vllm_ascend.ops.indexer_rope.rope_forward_triton_siso", side_effect=lambda x, *a, **k: x)
     def test_indexer_forward_reuses_wk_weights_proj(self, mock_rope, mock_devop):
         """forward_k + forward must run wk_weights_proj only once."""
         num_tokens, head_dim, weights_dim = 4, 128, 32
@@ -1468,6 +1469,7 @@ class TestAscendSFAImpl(TestBase):
         self.impl.enable_sparse_sfa_c8 = True
         self.impl.enable_sparse_sfa_turboquant = False
         self.impl.c8_cache_dtype = torch.int8
+        self.impl.mla_key_config = MLAKeyConfig(self.impl.kv_lora_rank, self.impl.c8_cache_dtype)
         self.impl.kv_a_layernorm = MagicMock()
         self.impl.kv_a_layernorm.weight = torch.ones(self.impl.kv_lora_rank)
         self.impl.kv_a_layernorm.variance_epsilon = 1e-5

@@ -59,6 +59,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.mla_config import MLAKeyConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
@@ -619,9 +620,6 @@ class AscendSFAMetadata:
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
-KRoPEFusion = Callable[
-    [torch.Tensor, torch.Tensor | None, torch.Tensor | None, Callable[[], torch.Tensor]], torch.Tensor
-]
 
 
 def needs_pcp_kv_gather(attn_metadata: AscendSFAMetadata, is_decode_sharded: bool) -> bool:
@@ -932,6 +930,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
     o_proj_weight_switch_pool_key = "sfa_pcp_o_proj"
 
+    mla_key_config: MLAKeyConfig | None = None
+
     # Optional hooks installed per layer by the model adapter.
     # The query hook takes projected Q and returns its lanes before K absorption.
     prepare_query_hook: (
@@ -940,7 +940,6 @@ class AscendSFAImpl(MLAAttentionImpl):
     ) = None
     # None in the KV lane means this layer borrows the cache.
     prepare_native_inputs_hook: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]] | None = None
-    select_k_rope_fusion_hook: Callable[[AscendSFAMetadata, torch.dtype], KRoPEFusion | None] | None = None
 
     def __init__(
         self,
@@ -1067,6 +1066,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, self.vllm_config.model_config)
+            self.mla_key_config = MLAKeyConfig(self.kv_lora_rank, self.c8_cache_dtype)
 
         if self.enable_sparse_sfa_turboquant:
             self.sfa_qsfa_packed_kv_head_dim = get_tq_fused_slot_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
@@ -1535,8 +1535,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         # all sparse-C8-SFA layers use custom_kv_rmsnorm_rope instead.
         if self.enable_sparse_sfa_c8:
             assert self.kv_a_layernorm is not None
-            select_fusion = self.select_k_rope_fusion_hook
-            fused_k_rope = select_fusion(attn_metadata, self.c8_cache_dtype) if select_fusion is not None else None
             return custom_kv_rmsnorm_rope(
                 kv_no_split,
                 self.kv_a_layernorm.weight,
@@ -1547,7 +1545,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 dst_type=self.c8_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
-                fused_k_rope=fused_k_rope,
+                key_config=self.mla_key_config,
+                decode_only=attn_metadata.num_prefills == 0 and attn_metadata.num_decode_tokens > 0,
                 use_rope=self.use_rope,
             )
 
@@ -2466,17 +2465,21 @@ def custom_kv_rmsnorm_rope(
     epsilon: float = 1e-5,
     dst_type: torch.dtype | int = torch.float8_e4m3fn,
     tile_size: int = SFA_QSFA_TILE_SIZE,
-    fused_k_rope: KRoPEFusion | None = None,
+    key_config: MLAKeyConfig | None = None,
+    decode_only: bool = False,
     use_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rms_in, rope_in = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
     k_nope, _ = torch_npu.npu_rms_norm(rms_in, gamma, epsilon=epsilon)
 
-    def native_rope() -> torch.Tensor:
-        return torch_npu.npu_interleave_rope(rope_in, cos, sin)
-
     if qk_rope_head_dim and use_rope:
-        k_rope = native_rope() if fused_k_rope is None else fused_k_rope(kv, cos, sin, native_rope)
+        assert cos is not None and sin is not None
+        # Standalone cache writers can omit the layer configuration.
+        if key_config is None:
+            key_config = MLAKeyConfig(kv_lora_rank, dst_type)
+        elif key_config.kv_lora_rank != kv_lora_rank or key_config.cache_dtype != dst_type:
+            raise ValueError("MLA key configuration does not match the KV split or cache dtype.")
+        k_rope = DeviceOperator.mla_key_rope(kv, cos, sin, key_config, decode_only=decode_only)
     else:
         k_rope = rope_in
 

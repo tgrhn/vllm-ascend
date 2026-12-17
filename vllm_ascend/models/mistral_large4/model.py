@@ -48,6 +48,7 @@ vLLM-Ascend already ships. Backend selection needs no patch: a config with
 
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from importlib.util import find_spec
 from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
@@ -58,10 +59,8 @@ from torch import nn
 from transformers import PreTrainedConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_ep_group
-from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -104,6 +103,7 @@ from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilde
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.mla_config import IndexerQueryConfig, MLAKeyConfig, MLAQueryConfig, SSMaxParams
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 from vllm_ascend.ops.rotary_embedding import (
@@ -112,7 +112,6 @@ from vllm_ascend.ops.rotary_embedding import (
 )
 
 if TYPE_CHECKING:
-    from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, KRoPEFusion
     from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 
 
@@ -207,6 +206,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         self.kv_lora_rank = config.kv_lora_rank
         self.qk_rope_head_dim = config.qk_rope_head_dim
         self.qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+        self.query_config = MLAQueryConfig(self.qk_rope_head_dim, use_rope=spec.use_rope)
         self.qk_nope_head_dim = config.qk_nope_head_dim if spec.use_rope else self.qk_head_dim
         self.v_head_dim = config.v_head_dim
         self.zero_kv_c, self.zero_k_pe = zero_kv_inputs
@@ -305,7 +305,10 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         impl = self.attn.mla_attn.impl
         impl.prepare_query_hook = self._prepare_sfa_query
         impl.prepare_native_inputs_hook = self._prepare_sfa_inputs
-        impl.select_k_rope_fusion_hook = self._select_k_rope_fusion
+        # Only C8 SFA owns a packed-key configuration. Leave other backends untouched.
+        key_config = getattr(impl, "mla_key_config", None)
+        if spec.use_rope and isinstance(key_config, MLAKeyConfig):
+            impl.mla_key_config = replace(key_config, mistral_rope=True)
 
         install_log_positions_hook(self, impl)
 
@@ -327,22 +330,6 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             kv = torch.nn.functional.pad(kv, (0, self.qk_rope_head_dim))
         return hidden_states, kv
 
-    def _select_k_rope_fusion(
-        self, attn_metadata: "AscendSFAMetadata", cache_dtype: torch.dtype
-    ) -> "KRoPEFusion | None":
-        # Eager dispatch costs more than the native rotation, so fuse only in FULL graphs.
-        if (
-            self.spec.use_rope
-            and self.kv_lora_rank == 512
-            and self.qk_rope_head_dim == 64
-            and cache_dtype == torch.float8_e4m3fn
-            and attn_metadata.num_prefills == 0
-            and attn_metadata.num_decode_tokens > 0
-            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
-        ):
-            return DeviceOperator.mistral_mla_key_rope
-        return None
-
     def _prepare_sfa_query(
         self,
         projected_query: torch.Tensor,
@@ -351,10 +338,9 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         decode_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare the query lanes before SFA absorbs the content lane."""
-        use_rope = self.spec.use_rope
         q = projected_query.view(-1, self.num_local_heads, self.qk_head_dim)
         ssmax = self.ssmax
-        log_positions = None
+        params = None
         if ssmax is not None:
             log_positions = self._query_log_positions
             if log_positions is None:
@@ -367,32 +353,9 @@ class AscendMistralMLAAttention(MistralMLAAttention):
                 )
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
+            params = SSMaxParams(log_positions, ssmax.s, ssmax.b)
 
-        def native_query() -> tuple[torch.Tensor, torch.Tensor]:
-            native_q = q
-            # RoPE precedes SSMax to preserve the upstream intermediate rounding.
-            if use_rope and cos is not None and sin is not None:
-                rope = native_q[..., self.qk_nope_head_dim :]
-                native_q[..., self.qk_nope_head_dim :] = self.attn.mla_attn.impl.rope_single(rope, cos, sin)
-            if ssmax is not None:
-                assert log_positions is not None
-                if use_rope:
-                    native_q = ssmax(native_q, log_positions)
-                else:
-                    native_q = ssmax(
-                        native_q, log_positions, out_head_dim=self.qk_nope_head_dim + self.qk_rope_head_dim
-                    )
-            elif not use_rope:
-                native_q = torch.nn.functional.pad(native_q, (0, self.qk_rope_head_dim))
-            q_nope, q_pe = native_q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-            if use_rope and cos is not None and sin is not None:
-                q_pe = q_pe.contiguous()
-            return q_nope, q_pe
-
-        if ssmax is not None and decode_only and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
-            assert log_positions is not None
-            return DeviceOperator.mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin, native_query)
-        return native_query()
+        return DeviceOperator.mistral_mla_query(q, cos, sin, params, self.query_config, decode_only=decode_only)
 
     def forward(
         self,
@@ -486,14 +449,12 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         # traced model forward would hand this backend the previous step's
         # values once the model is compiled.
         self.log_positions: torch.Tensor | None = None
-        self._enable_indexer_query_fusion = (
-            self.enable_sparse_li_c8
-            and self.c8_k_cache_dtype == torch.float8_e4m3fn
-            and self.qk_rope_head_dim == 64
-            and self.ssmax is not None
-            and not self.ssmax.fused
-            and not self.use_pcp
-            and get_current_vllm_config().parallel_config.decode_context_parallel_size == 1
+        self.query_config = IndexerQueryConfig(
+            rope_dim=self.qk_rope_head_dim,
+            cache_dtype=self.c8_k_cache_dtype if self.enable_sparse_li_c8 else None,
+            context_parallel=self.enable_sparse_li_c8
+            and (self.use_pcp or get_current_vllm_config().parallel_config.decode_context_parallel_size > 1),
+            ssmax_fused=self.ssmax is not None and self.ssmax.fused,
         )
 
     def process_weights_after_loading(self) -> None:
@@ -525,11 +486,6 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         decode_only = 0 < indexer_metadata.num_decode_tokens == indexer_metadata.num_actual_tokens
         return q_stream, fuse_cache and decode_only, fuse_store
 
-    def mistral_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """``q_input_norm``, then ``wq_b``, then SSMax — upstream's order."""
-        q = self.wq_b(self.q_input_norm(hidden_states))[0]
-        return self._scale_indexer_query(q.view(-1, self.n_head, self.head_dim))
-
     def _step_log_positions(self, num_tokens: int) -> torch.Tensor:
         """The step's log positions, trimmed to the rows this query holds.
 
@@ -556,10 +512,19 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
             return self.log_positions
         return self.log_positions[:num_tokens]
 
-    def _scale_indexer_query(self, q: torch.Tensor) -> torch.Tensor:
-        if self.ssmax is None:
-            return q
-        return self.ssmax(q, self._step_log_positions(q.shape[0]))
+    def _prepare_indexer_query(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        weights: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
+        ssmax = self.ssmax
+        params = None
+        if ssmax is not None:
+            params = SSMaxParams(self._step_log_positions(q.shape[0]), ssmax.s, ssmax.b)
+        return DeviceOperator.mistral_indexer_query(q, weights, cos, sin, params, self.query_config)
 
     def project_query(
         self,
@@ -569,7 +534,9 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         sin: torch.Tensor,
     ) -> torch.Tensor:
         del q_c
-        return self.apply_indexer_rope(self.mistral_q(hidden_states), cos, sin)
+        # The overlap path produces scoring weights later on the K stream.
+        query, _ = self._prepare_indexer_query(hidden_states, cos, sin, None)
+        return query
 
     def _project_query_and_weights(
         self,
@@ -579,21 +546,10 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         sin: torch.Tensor,
         weights: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if not self._enable_indexer_query_fusion or self.ssmax is None or self.log_positions is None:
-            return self.project_query(q_c, hidden_states, cos, sin), weights
-
-        q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
-        log_positions = self._step_log_positions(q.shape[0])
-        return DeviceOperator.mistral_indexer_query(
-            q,
-            weights,
-            log_positions,
-            self.ssmax.s,
-            self.ssmax.b,
-            cos,
-            sin,
-            lambda: (self.apply_indexer_rope(self._scale_indexer_query(q), cos, sin), weights),
-        )
+        del q_c
+        query, scores = self._prepare_indexer_query(hidden_states, cos, sin, weights)
+        assert scores is not None
+        return query, scores
 
 
 def prepare_indexer_for_ascend(indexer: nn.Module, config: Any) -> nn.Module:
