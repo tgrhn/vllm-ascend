@@ -15,6 +15,14 @@ class SSMaxParams(NamedTuple):
     weight: torch.Tensor
     bias: torch.Tensor
 
+    def apply(self, query: torch.Tensor) -> torch.Tensor:
+        # Match SSMaxScaling.forward, including rounding after each operation.
+        scale = (
+            self.log_positions.to(query.dtype)[:, None, None] * self.weight.to(query.dtype)[:, None]
+            + self.bias.to(query.dtype)[:, None]
+        )
+        return query * scale
+
 
 @dataclass(frozen=True, slots=True)
 class MLAQueryConfig:

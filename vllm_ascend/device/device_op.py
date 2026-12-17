@@ -59,16 +59,6 @@ else:
     triton_q_rms = None  # type: ignore
 
 
-def _ssmax_scale(
-    query: torch.Tensor, log_positions: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
-) -> torch.Tensor:
-    # Match SSMaxScaling.forward, including rounding after each operation.
-    scale = (
-        log_positions.to(query.dtype)[:, None, None] * weight.to(query.dtype)[:, None] + bias.to(query.dtype)[:, None]
-    )
-    return query * scale
-
-
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
 
@@ -96,7 +86,7 @@ class BaseDeviceAdaptor:
             rope = query[..., nope_dim:]
             query[..., nope_dim:] = torch_npu.npu_interleave_rope(rope.unsqueeze(2), cos, sin).squeeze(2)
         if ssmax is not None:
-            query = _ssmax_scale(query, *ssmax)
+            query = ssmax.apply(query)
         nope, pe = query.split([nope_dim, config.rope_dim], dim=-1)
         return nope, pe.contiguous() if rotate else pe
 
@@ -146,7 +136,7 @@ class BaseDeviceAdaptor:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Scale before rotating the leading lanes. Overlapped Q has no scoring weights yet."""
         if ssmax is not None:
-            query = _ssmax_scale(query, *ssmax)
+            query = ssmax.apply(query)
         return BaseDeviceAdaptor.indexer_rope(query, cos, sin, config.rope_dim, is_neox_style=False), weights
 
     @staticmethod
