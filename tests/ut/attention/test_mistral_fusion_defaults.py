@@ -141,7 +141,7 @@ def test_indexer_default_preserves_existing_eligibility(
     monkeypatch.setitem(
         sys.modules, "vllm_ascend.ops.triton.mistral.indexer_q", SimpleNamespace(try_fused_indexer_query=kernel)
     )
-    monkeypatch.setattr(device_op, "apply_indexer_rope", lambda x, *a, **kw: x + 1)
+    monkeypatch.setattr(device_op.BaseDeviceAdaptor, "indexer_rope", lambda x, *a, **kw: x + 1)
     q = torch.ones(3, 32, 128)
     weights = torch.ones(3, 32)
     scale = None if ssmax_kind == "none" else torch.ones(32)
@@ -167,7 +167,7 @@ def test_mistral_device_operator_dispatch(monkeypatch, module):
     )
     monkeypatch.setattr(device_op, "CUDAGraphMode", GraphMode)
     monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", lambda x, *_: x + 1, raising=False)
-    monkeypatch.setattr(device_op, "apply_indexer_rope", lambda x, *a, **kw: x + 1)
+    monkeypatch.setattr(device_op.BaseDeviceAdaptor, "indexer_rope", lambda x, *a, **kw: x + 1)
     params = SSMaxParams(logs, scale, scale)
     if module == "mla_q":
         method, wrapper = "mistral_mla_query", "try_ssmax_split_rope"
@@ -215,14 +215,12 @@ def test_mistral_device_operator_dispatch(monkeypatch, module):
 @pytest.mark.parametrize("weighted", [True, False])
 @pytest.mark.parametrize("rope_dim", [0, 4])
 def test_indexer_scale_before_interleaved_rotation(monkeypatch, weighted, rope_dim):
-    from vllm_ascend.ops import indexer_rope
-
-    monkeypatch.setattr(indexer_rope, "HAS_TRITON", False)
+    monkeypatch.setattr(device_op, "HAS_TRITON", False)
 
     def rotate(x, cos, sin):
         return torch.cat((-x[..., 1::2], x[..., ::2]), dim=-1)
 
-    monkeypatch.setattr(indexer_rope.torch_npu, "npu_interleave_rope", rotate, raising=False)
+    monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", rotate, raising=False)
     q = torch.arange(24).reshape(2, 2, 6).bfloat16()
     scores = torch.ones(2, 8)[:, -2:] if weighted else None
     logs, slope, bias = torch.tensor([0.7, 1.1]), torch.tensor([0.3, 1.3]), torch.tensor([1.1, -0.2])

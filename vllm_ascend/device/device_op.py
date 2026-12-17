@@ -35,10 +35,10 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.device.mla_config import IndexerQueryConfig, MLAKeyConfig, MLAQueryConfig, SSMaxParams
 from vllm_ascend.device.paged_mla_cache_read import try_load_strided_mla_cache
-from vllm_ascend.ops.indexer_rope import apply_indexer_rope
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
+from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_scale_alg
 
@@ -113,6 +113,29 @@ class BaseDeviceAdaptor:
         return torch_npu.npu_interleave_rope(kv[..., config.kv_lora_rank :], cos, sin)
 
     @staticmethod
+    def indexer_rope(
+        states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rope_dim: int, is_neox_style: bool
+    ) -> torch.Tensor:
+        """Rotate the leading Q or K lanes. Triton updates contiguous inputs in place."""
+        if rope_dim == 0:
+            return states
+        if HAS_TRITON:
+            return rope_forward_triton_siso(states, cos, sin, rope_dim=rope_dim, is_neox_style=is_neox_style)
+
+        rotary, tail = states.split([rope_dim, states.shape[-1] - rope_dim], dim=-1)
+        rotary = rotary.unsqueeze(2)
+        cos = cos.view(-1, 1, 1, rope_dim)
+        sin = sin.view(-1, 1, 1, rope_dim)
+        if is_neox_style:
+            rotary = torch_npu.npu_rotary_mul(rotary, cos, sin)
+        else:
+            rotary = torch_npu.npu_interleave_rope(rotary, cos, sin)
+            # The NPU operator emits split halves. Keep the same interleaved
+            # cache layout as the Triton path.
+            rotary = torch.stack(rotary.chunk(2, dim=-1), dim=-1).flatten(-2)
+        return torch.cat([rotary.squeeze(2), tail], dim=-1)
+
+    @staticmethod
     def mistral_indexer_query(
         query: torch.Tensor,
         weights: torch.Tensor | None,
@@ -124,7 +147,7 @@ class BaseDeviceAdaptor:
         """Scale before rotating the leading lanes. Overlapped Q has no scoring weights yet."""
         if ssmax is not None:
             query = _ssmax_scale(query, *ssmax)
-        return apply_indexer_rope(query, cos, sin, config.rope_dim, is_neox_style=False), weights
+        return BaseDeviceAdaptor.indexer_rope(query, cos, sin, config.rope_dim, is_neox_style=False), weights
 
     @staticmethod
     def get_indexer_metadata_op():

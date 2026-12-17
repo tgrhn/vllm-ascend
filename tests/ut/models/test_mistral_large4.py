@@ -801,10 +801,10 @@ def test_indexer_uses_interleaved_rope_or_bypasses_it_for_both_q_and_k(monkeypat
         return torch.cat((x[..., :rope_dim] + 1, x[..., rope_dim:]), dim=-1)
 
     monkeypatch.setattr(indexer.AscendSFAIndexerBackend, "__init__", init_backend)
-    from vllm_ascend.ops import indexer_rope
+    from vllm_ascend.device import device_op
 
-    monkeypatch.setattr(indexer_rope, "HAS_TRITON", True)
-    monkeypatch.setattr(indexer_rope, "rope_forward_triton_siso", fake_rope, raising=False)
+    monkeypatch.setattr(device_op, "HAS_TRITON", True)
+    monkeypatch.setattr(device_op, "rope_forward_triton_siso", fake_rope, raising=False)
     upstream = SimpleNamespace(indexer_use_rope=use_rope, q_input_norm=lambda x: x, ssmax=None)
     backend = ml4.AscendMistralIndexerBackend(upstream, 4)
     x = torch.arange(16).reshape(2, 8)
@@ -821,20 +821,17 @@ def test_indexer_uses_interleaved_rope_or_bypasses_it_for_both_q_and_k(monkeypat
 
 
 def test_nontriton_indexer_restores_interleaved_cache_layout(monkeypatch):
-    from vllm_ascend.attention import indexer
-
     def split_half_rope(x, cos, sin):
         return torch.cat((-x[..., 1::2], x[..., 0::2]), dim=-1)
 
-    from vllm_ascend.ops import indexer_rope
+    from vllm_ascend.device import device_op
 
-    monkeypatch.setattr(indexer_rope, "HAS_TRITON", False)
-    monkeypatch.setattr(indexer.torch_npu, "npu_interleave_rope", split_half_rope)
-    backend = SimpleNamespace(qk_rope_head_dim=4, head_dim=6, is_rope_neox_style=False)
+    monkeypatch.setattr(device_op, "HAS_TRITON", False)
+    monkeypatch.setattr(device_op.torch_npu, "npu_interleave_rope", split_half_rope)
     x = torch.tensor([[[1, 2, 3, 4, 5, 6]]])
     cos, sin = torch.zeros(1, 1, 1, 4), torch.ones(1, 1, 1, 4)
 
-    out = indexer.AscendSFAIndexerBackend.apply_indexer_rope(backend, x, cos, sin)
+    out = device_op.DeviceOperator.indexer_rope(x, cos, sin, rope_dim=4, is_neox_style=False)
 
     torch.testing.assert_close(out, torch.tensor([[[-2, 1, -4, 3, 5, 6]]]))
 

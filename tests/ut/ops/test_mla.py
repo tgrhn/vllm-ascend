@@ -194,9 +194,9 @@ class TestAscendSFAIndexerBackend(TestBase):
         q_c = torch.zeros(2, 16)
         k_hidden_states = torch.zeros(2, 32)
         with (
-            patch("vllm_ascend.ops.indexer_rope.HAS_TRITON", True),
+            patch("vllm_ascend.device.device_op.HAS_TRITON", True),
             patch(
-                "vllm_ascend.ops.indexer_rope.rope_forward_triton_siso",
+                "vllm_ascend.device.device_op.rope_forward_triton_siso",
                 side_effect=lambda x, *args, **kwargs: x,
             ),
             patch(

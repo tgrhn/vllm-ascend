@@ -59,7 +59,6 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.ops.indexer_rope import apply_indexer_rope
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
@@ -770,7 +769,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         k_li = self.k_norm(k_li).unsqueeze(1)
         k_li = k_li.view(-1, 1, self.head_dim)
 
-        k_li = self.apply_indexer_rope(k_li, cos, sin)
+        k_li = DeviceOperator.indexer_rope(k_li, cos, sin, self.qk_rope_head_dim, self.is_rope_neox_style)
 
         return k_li, indexer_weights
 
@@ -932,7 +931,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         else:
             q_li, _ = self.wq_b(q_c)
         q_li = q_li.view(-1, self.n_head, self.head_dim)
-        return self.apply_indexer_rope(q_li, cos, sin)
+        return DeviceOperator.indexer_rope(q_li, cos, sin, self.qk_rope_head_dim, self.is_rope_neox_style)
 
     def _project_query_and_weights(
         self,
@@ -944,10 +943,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare query and scoring weights for the same Top-K call."""
         return self.project_query(q_c, hidden_states, cos, sin), weights
-
-    def apply_indexer_rope(self, states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        """Apply the same rotation and output layout to indexer queries and keys."""
-        return apply_indexer_rope(states, cos, sin, self.qk_rope_head_dim, self.is_rope_neox_style)
 
     def _get_local_qli_inputs(
         self, indexer_metadata: AscendSFAIndexerMetadata
