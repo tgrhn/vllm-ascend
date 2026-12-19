@@ -850,6 +850,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             value = value.contiguous()
 
         use_max_workspace = self._use_max_workspace_for_fia_graph
+        pre_tokens = self.sliding_window - 1 if self.sliding_window is not None else SWA_INT_MAX
         workspace = get_capture_resource(
             _FIA_V2_WORKSPACE_KEY,
             lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
@@ -866,7 +867,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 softmax_scale=self.scale,
                 num_query_heads=self.num_heads,
                 sparse_mode=4 if self.sliding_window is not None else 3,
-                pre_tokens=self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                pre_tokens=pre_tokens,
                 next_tokens=0,
                 learnable_sink=self.sinks,
             ),
@@ -887,7 +888,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "num_key_value_heads": self.num_kv_heads,
                 "num_query_heads": self.num_heads,
                 "sparse_mode": 4 if self.sliding_window is not None else 3,
-                "pre_tokens": self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                "pre_tokens": pre_tokens,
                 "next_tokens": 0,
                 "softmax_scale": self.scale,
                 "learnable_sink": self.sinks,
@@ -1050,7 +1051,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 num_query_heads=self.num_heads,
                 num_key_value_heads=self.num_kv_heads,
                 input_layout="TND",
-                pre_tokens=self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                pre_tokens=self.sliding_window - 1 if self.sliding_window is not None else SWA_INT_MAX,
                 next_tokens=0,
                 atten_mask=attn_metadata.attn_mask,
                 sparse_mode=sparse_mode,
