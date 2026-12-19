@@ -157,6 +157,19 @@ def test_forward_non_pa_branches_receive_contiguous_kv(branch, contiguous, cross
     torch.testing.assert_close(output, torch.ones_like(query))
 
 
+@pytest.mark.parametrize("window,expected_pre", [(1, 0), (2048, 2047)])
+@pytest.mark.parametrize("diffusion", [False, True])
+def test_causal_fia_window_includes_current_token(window, expected_pre, diffusion):
+    impl = _make_impl()
+    impl.sliding_window = window
+    metadata = _make_metadata()
+    if diffusion:
+        metadata.diffusion_causal = torch.tensor([True])
+
+    params = impl._get_fia_mask_params(metadata, torch.device("cpu"))
+    assert params == (metadata.attn_mask, 4, expected_pre, 0)
+
+
 @pytest.mark.parametrize("window,expected_mode,expected_tokens", [(None, 0, attn_module.SWA_INT_MAX), (3, 4, 2)])
 def test_non_causal_fia_mask_params(window, expected_mode, expected_tokens):
     impl = _make_impl()

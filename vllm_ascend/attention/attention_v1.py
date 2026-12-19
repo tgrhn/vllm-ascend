@@ -711,10 +711,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # updates lengths/block tables), so capture-time parameters must stay
         # valid for every replay shape. The mask is only skipped on the eager
         # path, where the metadata describes the real batch.
-        pre_tokens = self.sliding_window or SWA_INT_MAX
-        is_diffusion = isinstance(getattr(attn_metadata, "diffusion_causal", None), torch.Tensor)
-        if self.sliding_window is not None and is_diffusion:
-            pre_tokens = self.sliding_window - 1
+        # FIA counts preceding keys. The causal window also includes the current token.
+        pre_tokens = self.sliding_window - 1 if self.sliding_window is not None else SWA_INT_MAX
         return (
             attn_metadata.attn_mask,
             4 if self.sliding_window else 3,
