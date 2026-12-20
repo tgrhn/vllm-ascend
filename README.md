@@ -23,6 +23,8 @@ vLLM Ascend Plugin
 <a ><b>English</b></a> | <a href="README.zh.md"><b>中文</b></a>
 </p>
 
+**Fork research (TR)** · [vLLM-GR / Decision Head Graph Replay — CLEF Flash on Ascend 950DT](README-vllm-gr.md)
+
 ---
 *Latest News* 🔥
 
