@@ -2,12 +2,11 @@
 
 ## 1 Introduction
 
-Muse Glimmer 1.5 30B is a dense model for tasks such as question answering and mathematical reasoning.
+Muse Glimmer 1.5 30B combines a dense text decoder with a vision encoder for question answering, mathematical reasoning, and image and video understanding.
 Its text decoder uses grouped-query attention with a 2,048-token sliding window and full attention
-every fourth layer. This guide runs the text decoder on Ascend 950DT and checks greedy completions
-both online and offline.
+every fourth layer. This guide covers BF16 text, image and video inference on Ascend 950DT with eager execution.
 
-The offline regression uses the vLLM Ascend development branch with the vLLM revision
+The regression uses the vLLM Ascend development branch with the vLLM revision
 pinned in [`.github/vllm-main-verified.commit`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/vllm-main-verified.commit).
 Support is experimental. The settings below describe the initial validation configuration.
 
@@ -16,11 +15,11 @@ Support is experimental. The settings below describe the initial validation conf
 | Feature | Configuration used in this guide |
 | --- | --- |
 | Hardware and precision | Ascend 950DT, BF16 |
-| Input and output | Text completions only |
+| Input and output | Text, image or video input; text output |
 | Execution | Single node, tensor parallelism, eager mode |
 | Prefill | Chunked prefill enabled, prefix caching disabled |
 | Model context capacity | 1,048,576 tokens |
-| Context limit in this example | 131,072 tokens including the completion |
+| Context in the examples | Text: 131,072 tokens; multimodal: 8,192 tokens including completion |
 
 See [Supported Models](../../user_guide/support_matrix/supported_models.md) and the
 [Feature Guide](../../user_guide/feature_guide/index.md) for the wider support matrix and configuration options.
@@ -33,7 +32,7 @@ See [Supported Models](../../user_guide/support_matrix/supported_models.md) and 
 | --- | --- | --- |
 | Muse Glimmer 1.5 30B BF16 | Ascend 950DT | [Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) or [ModelScope](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B) |
 
-Download the complete checkpoint, including its tokenizer, configuration and weight shards.
+Download the complete checkpoint, including its tokenizer, configuration, processor files and text and vision weight shards.
 The validation runs used Hugging Face revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`.
 For example, with the Hugging Face CLI and access to the model, run:
 
@@ -97,6 +96,8 @@ from the validation run. When adapting them, choose a size that divides the 32 q
 heads evenly and fits the weights and KV cache in the available device memory.
 The decoder replicates its two KV heads when the tensor parallel size exceeds two.
 
+#### Text-only deployment
+
 ```bash
 # Replace <YOUR_MODEL_PATH> with the directory recorded in Section 3.1.
 export MODEL_PATH="<YOUR_MODEL_PATH>"
@@ -133,9 +134,25 @@ Expected output:
 200
 ```
 
+#### Multimodal deployment
+
+Stop the text-only service before starting this example.
+
+```bash
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+vllm serve "<YOUR_MODEL_PATH>" \
+    --served-model-name muse-glimmer --host 127.0.0.1 --port 8000 \
+    --tensor-parallel-size 4 --dtype bfloat16 --enforce-eager \
+    --max-model-len 8192 --max-num-seqs 2 --max-num-batched-tokens 4096 \
+    --gpu-memory-utilization 0.7 --no-enable-prefix-caching \
+    --reasoning-parser muse_glimmer --limit-mm-per-prompt '{"image":1,"video":1}'
+```
+
+Use the tensor parallel size appropriate for the available devices. The `--language-model-only` option must be omitted so the vision encoder is loaded. A successful `curl -fsS http://127.0.0.1:8000/health` returns HTTP 200.
+
 ## 6 Functional Verification
 
-Send two raw prompts. The command prints the first word of each completion in input order.
+Start the text-only service and send two raw prompts. The command prints the first word of each completion in input order.
 
 ```bash
 curl -fsS http://127.0.0.1:8000/v1/completions \
@@ -190,6 +207,53 @@ MODEL_PATH="<YOUR_MODEL_PATH>" VLLM_WORKER_MULTIPROC_METHOD=spawn python glimmer
 
 The final two lines should match the online example.
 
+### 6.2 Multimodal Generation
+
+Start the multimodal service from Section 5 before running these requests.
+
+Save the following as `multimodal_chat.py`. Supply either a PNG image or MP4 video and a question about its content.
+
+```python
+import base64
+import sys
+from pathlib import Path
+
+import requests
+
+path = Path(sys.argv[1])
+media_type, mime = {".png": ("image_url", "image/png"),
+                    ".mp4": ("video_url", "video/mp4")}[path.suffix.lower()]
+data = base64.b64encode(path.read_bytes()).decode("ascii")
+response = requests.post(
+    "http://127.0.0.1:8000/v1/chat/completions",
+    json={
+        "model": "muse-glimmer",
+        "messages": [{"role": "user", "content": [
+            {"type": media_type, media_type: {"url": f"data:{mime};base64,{data}"}},
+            {"type": "text", "text": sys.argv[2]},
+        ]}],
+        "temperature": 0, "max_tokens": 512, "reasoning_effort": "low",
+    },
+    timeout=150,
+)
+response.raise_for_status()
+print(response.json()["choices"][0]["message"]["content"])
+```
+
+For a solid red image named `red.png`:
+
+```bash
+python multimodal_chat.py red.png 'What color fills the entire image? Answer with one color name.'
+```
+
+Expected answer: `red`. For a video named `red-blue.mp4` containing red frames followed by blue frames:
+
+```bash
+python multimodal_chat.py red-blue.mp4 'What two colors fill the screen in this video, in chronological order? Answer with just the two color names.'
+```
+
+Expected answer: `red blue`.
+
 ## 7 Accuracy Evaluation
 
 Stop the server and run the regression test from the `vllm-ascend` repository root.
@@ -200,15 +264,15 @@ generated tokens.
 ```bash
 # Replace <YOUR_MODEL_PATH> with the directory recorded in Section 3.1.
 MUSE_GLIMMER_MODEL_PATH="<YOUR_MODEL_PATH>" python -m pytest -q \
-    tests/e2e/pull_request/four_card/test_muse_glimmer.py::test_muse_glimmer_text_tp4_eager
+    tests/e2e/pull_request/four_card/test_muse_glimmer.py
 ```
 
-Expect one passing test. For dataset-level evaluation, see [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md).
+Expect two passing tests. The multimodal regression checks text, two images and two videos with opposite color order. For dataset-level evaluation, see [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md).
 Record the prompt format, reasoning effort and generation limit alongside each score.
 
 ## 8 Performance Evaluation
 
-Restart the server from Section 5.1. Warm it up with Section 6, then measure short completions
+Restart the text-only server from Section 5.1. Warm it up with the text prompts in Section 6, then measure short completions
 with the [serving benchmark](../../developer_guide/performance_and_debug/performance_benchmark.md).
 
 ```bash
@@ -236,7 +300,7 @@ Generated tokens: 4096
 ```
 
 Compare output tokens per second, time to first token and time per output token in the
-benchmark report. Keep prompt lengths, concurrency and sampling settings fixed across runs.
+benchmark report. Keep prompt lengths, concurrency and sampling settings fixed across runs. For multimodal performance measurements, also keep media resolution, duration and frame sampling fixed.
 
 ## 9 Performance Tuning
 

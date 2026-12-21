@@ -158,7 +158,7 @@ runner_mapping:
   # Match the four-device Ascend 950 PD validation environment.
   tests/e2e/pull_request/four_card/test_glm5_3_flash_pd\.py$:
     default: a5-4
-  # Muse Glimmer BF16 text inference is validated on four Ascend 950DT devices.
+  # Muse Glimmer BF16 text and multimodal inference is validated on four Ascend 950DT devices.
   tests/e2e/pull_request/four_card/test_muse_glimmer\.py$:
     default: a5-4
   # Sparse KV offload native ops require A3, even for the TP=1 runner test.
