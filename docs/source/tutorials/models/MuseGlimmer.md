@@ -183,10 +183,6 @@ The final two lines should match the online example.
 
 ## 7 Accuracy Evaluation
 
-The Ascend 950DT validation run used TP4 with a 131,072-token context limit and
-answered 28 of 30 AIME 2026 questions correctly at high reasoning effort.
-The longest sequence in that run contained 65,948 tokens including the completion.
-
 From the vLLM Ascend repository root, run the regression test with the server stopped.
 The test uses a shorter 2,048-token context to keep CI costs low.
 It compares token IDs from individual requests with those from a mixed-length batch.
