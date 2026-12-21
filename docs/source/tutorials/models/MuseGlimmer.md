@@ -20,7 +20,7 @@ Support is experimental. The settings below describe the initial validation conf
 | Execution | Single node, tensor parallelism, eager mode |
 | Prefill | Chunked prefill enabled, prefix caching disabled |
 | Model context capacity | 1,048,576 tokens |
-| Recommended deployment limit | 131,072 tokens including the completion |
+| Context limit in this example | 131,072 tokens including the completion |
 
 See [Supported Models](../../user_guide/support_matrix/supported_models.md) and the
 [Feature Guide](../../user_guide/feature_guide/index.md) for the wider support matrix and configuration options.
@@ -49,12 +49,15 @@ Replace `<YOUR_MODEL_PATH>` with that directory in the commands below.
 ## 4 Installation
 
 For Ascend 950DT, complete the [environment and driver checks](../../getting_started/installation.md#installation-requirements)
-and prepare a clean Python environment with CANN. Follow the
-[source installation guide](../../getting_started/installation.md#installation) using the vLLM revision
-pinned by your vLLM Ascend checkout. From the parent directory of the two source trees, run:
+and activate a clean Python environment with CANN configured. Start in an empty directory.
+The commands below install vLLM Ascend from its development branch and use the vLLM
+revision verified for that checkout.
 
 ```bash
-git -C vllm checkout "$(cat vllm-ascend/.github/vllm-main-verified.commit)"
+git clone --depth 1 --branch main https://github.com/vllm-project/vllm-ascend.git
+git clone --filter=blob:none --no-checkout https://github.com/vllm-project/vllm.git
+git -C vllm checkout --detach "$(cat vllm-ascend/.github/vllm-main-verified.commit)"
+
 VLLM_TARGET_DEVICE=empty python -m pip install -e ./vllm \
     --extra-index-url https://download.pytorch.org/whl/cpu/
 python -m pip install -e ./vllm-ascend \
@@ -63,7 +66,8 @@ python -m pip install -e ./vllm-ascend \
     --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
 ```
 
-Complete the hardware-specific post-installation steps in the installation guide.
+Complete the Ascend 950DT steps in the [installation guide](../../getting_started/installation.md#installation).
+Keep both source directories in place because the packages are installed in editable mode.
 Verify that the plugin imports and the runtime can see the NPUs:
 
 ```bash
@@ -183,10 +187,10 @@ The final two lines should match the online example.
 
 ## 7 Accuracy Evaluation
 
-From the vLLM Ascend repository root, run the regression test with the server stopped.
-The test uses a shorter 2,048-token context to keep CI costs low.
-It compares token IDs from individual requests with those from a mixed-length batch.
-The longer prompt uses 2,040 input tokens and eight generated tokens.
+Stop the server and run the regression test from the `vllm-ascend` repository root.
+It checks that individual requests and a mixed-length batch produce identical token IDs.
+The longer request fills the test's 2,048-token context with 2,040 input tokens and eight
+generated tokens.
 
 ```bash
 # Replace <YOUR_MODEL_PATH> with the directory recorded in Section 3.1.
