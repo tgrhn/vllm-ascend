@@ -900,6 +900,7 @@ class NPUPlatform(Platform):
         cls._validate_indexer_pp_config(vllm_config)
 
         _validate_target_dcp_config(vllm_config)
+        _validate_draft_early_exit_config(vllm_config)
         _validate_adaptive_verification_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
@@ -991,7 +992,7 @@ class NPUPlatform(Platform):
             get_mrv2_in_profile_run,
             select_draft_moe_comm_routes,
             select_moe_comm_method,
-            use_cann_megamoe,
+            should_run_megamoe_for_batch,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
         from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -1068,7 +1069,7 @@ class NPUPlatform(Platform):
         extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
-            "use_mega_moe": use_cann_megamoe(vllm_config),
+            "use_mega_moe": should_run_megamoe_for_batch(max_tokens_across_dp, vllm_config),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,
             "mmrs_fusion": mmrs_fusion,
@@ -2762,6 +2763,15 @@ def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
             "Watermarking with probabilistic speculative decoding is not supported on NPU. "
             "Remove --watermark-config or disable speculative decoding."
         )
+
+
+def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
+    spec = vllm_config.speculative_config
+    if spec is None or vllm_version_is("0.35.0"):
+        return
+
+    if spec.draft_early_exit:
+        raise ValueError("draft_early_exit requires CUDA graph WHILE nodes and is not supported on Ascend.")
 
 
 def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
