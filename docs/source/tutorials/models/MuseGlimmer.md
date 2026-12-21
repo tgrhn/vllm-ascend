@@ -284,7 +284,7 @@ The following text-generation results were measured using Muse Glimmer 1.5 30B B
 | AIME 2026 | 28 / 30 | 93.33% |
 | MMLU-Pro | 10,047 / 12,032 | 83.50% |
 
-The evaluation used an offline vLLM generation driver with the checkpoint chat template. GSM8K, GPQA Diamond and MMLU-Pro used low reasoning effort and a 2,048-token context budget. AIME 2026 used high reasoning effort and a 131,072-token context. Truncated responses and inputs exceeding the evaluation budget count as incorrect.
+The evaluation used an offline vLLM generation driver with the checkpoint chat template. GSM8K, GPQA Diamond and MMLU-Pro used low reasoning effort. AIME 2026 used high reasoning effort and a 131,072-token context. Truncated responses and inputs exceeding the evaluation budget count as incorrect.
 
 ## 8 Performance Evaluation
 
