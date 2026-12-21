@@ -7,8 +7,8 @@ Its text decoder uses grouped-query attention with a 2,048-token sliding window 
 every fourth layer. This guide runs the text decoder on Ascend 950DT and checks greedy completions
 both online and offline.
 
-The offline regression uses the vLLM Ascend development branch with
-[vLLM at `d85892a6`](https://github.com/vllm-project/vllm/commit/d85892a64f90a9df1c03af975ee7010fee535c6d).
+The offline regression uses the vLLM Ascend development branch with the vLLM revision
+pinned in [`.github/vllm-main-verified.commit`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/vllm-main-verified.commit).
 Support is experimental. The settings below describe the initial validation configuration.
 
 ## 2 Supported Features
@@ -34,7 +34,7 @@ See [Supported Models](../../user_guide/support_matrix/supported_models.md) and 
 | Muse Glimmer 1.5 30B BF16 | Ascend 950DT | [Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) or [ModelScope](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B) |
 
 Download the complete checkpoint, including its tokenizer, configuration and weight shards.
-The regression test uses Hugging Face revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`.
+The validation runs used Hugging Face revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`.
 For example, with the Hugging Face CLI and access to the model, run:
 
 ```bash
@@ -193,7 +193,7 @@ The final two lines should match the online example.
 ## 7 Accuracy Evaluation
 
 Stop the server and run the regression test from the `vllm-ascend` repository root.
-It checks that individual requests and a mixed-length batch produce identical token IDs.
+It checks that individual requests and a mixed-length batch produce the expected answers.
 The longer request fills the test's 2,048-token context with 2,040 input tokens and eight
 generated tokens.
 

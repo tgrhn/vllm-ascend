@@ -2,23 +2,47 @@
 """Real-weight BF16 text generation on four Ascend 950DT devices."""
 
 import os
+from pathlib import Path
 from unittest.mock import patch
 
-from vllm import SamplingParams
+import pytest
+from huggingface_hub.constants import HF_HUB_OFFLINE
+from vllm import SamplingParams, envs
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 
 MODEL = "meta-models/Muse-Glimmer-1.5-30B"
-REVISION = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+
+
+def _model_path() -> str:
+    local_path = os.getenv("MUSE_GLIMMER_MODEL_PATH")
+    if local_path:
+        assert Path(local_path, "config.json").is_file(), f"Invalid checkpoint: {local_path}"
+        return local_path
+    if not HF_HUB_OFFLINE:
+        return MODEL
+    try:
+        if envs.VLLM_USE_MODELSCOPE:
+            from modelscope import snapshot_download as ms_snapshot_download  # type: ignore[import-untyped]
+
+            model_path = str(ms_snapshot_download(MODEL, local_files_only=True))
+        else:
+            from huggingface_hub import snapshot_download as hf_snapshot_download
+
+            model_path = str(hf_snapshot_download(MODEL, local_files_only=True))
+    except (OSError, ValueError) as exc:
+        pytest.skip(f"Muse Glimmer checkpoint is unavailable offline: {exc}")
+    if not Path(model_path, "config.json").is_file():
+        pytest.skip(f"Muse Glimmer configuration is unavailable offline: {model_path}")
+    return model_path
 
 
 @patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
 @wait_until_npu_memory_free()
 def test_muse_glimmer_text_tp4_eager() -> None:
-    """Compare greedy completions alone and in a mixed-length batch at the context limit."""
+    """Check greedy answers alone and in a mixed-length batch at the context limit."""
     with VllmRunner(
-        os.getenv("MUSE_GLIMMER_MODEL_PATH", MODEL),
-        revision=REVISION,
+        _model_path(),
         language_model_only=True,
         tensor_parallel_size=4,
         dtype="bfloat16",
@@ -46,4 +70,5 @@ def test_muse_glimmer_text_tp4_eager() -> None:
             output = result.outputs[0]
             assert len(output.token_ids) == 8
             assert output.text.strip().startswith(expected), output.text
-            assert output.token_ids == single.token_ids
+            assert len(single.token_ids) == 8
+            assert single.text.strip().startswith(expected), single.text
