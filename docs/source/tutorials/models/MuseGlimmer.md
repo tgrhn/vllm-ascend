@@ -115,6 +115,11 @@ The scheduler can process up to 2,048 tokens per iteration across at most 32 seq
 Longer prompts span multiple prefill iterations. The engine targets 80% of device memory.
 The number of concurrent long requests depends on the available KV cache.
 
+For chat completions, add `--reasoning-parser muse_glimmer` to the launch command.
+The built-in vLLM parser separates `to=self` reasoning from the `to=user` answer.
+Display `choices[0].message.content` as the final answer. The raw text completions
+in Section 6 do not require this flag.
+
 Check readiness from another terminal. If the check fails, inspect the startup log and the
 [FAQ](#10-faq) before sending requests.
 
