@@ -17,9 +17,10 @@ Support is experimental. The settings below describe the initial validation conf
 | --- | --- |
 | Hardware and precision | Ascend 950DT, BF16 |
 | Input and output | Text completions only |
-| Execution | Single node, tensor parallelism (TP4), eager mode |
+| Execution | Single node, tensor parallelism, eager mode |
 | Prefill | Chunked prefill enabled, prefix caching disabled |
-| Context | 2,048 tokens including the completion |
+| Model context capacity | 1,048,576 tokens |
+| Recommended deployment limit | 131,072 tokens including the completion |
 
 See [Supported Models](../../user_guide/support_matrix/supported_models.md) and the
 [Feature Guide](../../user_guide/feature_guide/index.md) for the wider support matrix and configuration options.
@@ -63,7 +64,7 @@ python -m pip install -e ./vllm-ascend \
 ```
 
 Complete the hardware-specific post-installation steps in the installation guide.
-Verify that the plugin imports and enough devices are visible for TP4:
+Verify that the plugin imports and the runtime can see the NPUs:
 
 ```bash
 python - <<'PY'
@@ -72,23 +73,25 @@ import torch_npu
 import vllm
 import vllm_ascend
 
-assert torch.npu.device_count() >= 4, "Check NPU visibility for TP4"
-print("TP4 device check passed")
+assert torch.npu.device_count() > 0, "Check NPU visibility"
+print("NPU device check passed")
 PY
 ```
 
 Expected final line:
 
 ```text
-TP4 device check passed
+NPU device check passed
 ```
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
 ### 5.1 Single-Node Online Deployment
 
-Run prefill and decode on the same node. The following command uses the offline regression
-settings and binds the service to the local host.
+Run prefill and decode on the same node. The examples use the tensor parallel size
+from the validation run. When adapting them, choose a size that divides the 32 query
+heads evenly and fits the weights and KV cache in the available device memory.
+The decoder replicates its two KV heads when the tensor parallel size exceeds two.
 
 ```bash
 # Replace <YOUR_MODEL_PATH> with the directory recorded in Section 3.1.
@@ -100,13 +103,13 @@ vllm serve "$MODEL_PATH" \
     --language-model-only --dtype bfloat16 \
     --tensor-parallel-size 4 --enforce-eager \
     --block-size 128 --no-enable-prefix-caching --enable-chunked-prefill \
-    --max-num-batched-tokens 1024 --max-num-seqs 2 \
-    --max-model-len 2048 --gpu-memory-utilization 0.5
+    --max-num-batched-tokens 2048 --max-num-seqs 32 \
+    --max-model-len 131072 --gpu-memory-utilization 0.8
 ```
 
-The scheduler can process up to 1,024 tokens per iteration across at most two sequences.
-Longer prompts span multiple prefill iterations. The memory utilization setting reserves a
-target fraction of 0.5 of each device's memory for the engine.
+The scheduler can process up to 2,048 tokens per iteration across at most 32 sequences.
+Longer prompts span multiple prefill iterations. The engine targets 80% of device memory.
+The number of concurrent long requests depends on the available KV cache.
 
 Check readiness from another terminal. If the check fails, inspect the startup log and the
 [FAQ](#10-faq) before sending requests.
@@ -160,10 +163,10 @@ if __name__ == "__main__":
         block_size=128,
         enable_prefix_caching=False,
         enable_chunked_prefill=True,
-        max_num_batched_tokens=1024,
-        max_num_seqs=2,
-        max_model_len=2048,
-        gpu_memory_utilization=0.5,
+        max_num_batched_tokens=2048,
+        max_num_seqs=32,
+        max_model_len=131072,
+        gpu_memory_utilization=0.8,
     )
     prompts = ["The capital of France is", "2 + 2 ="]
     params = SamplingParams(temperature=0, max_tokens=8)
@@ -180,7 +183,12 @@ The final two lines should match the online example.
 
 ## 7 Accuracy Evaluation
 
+The Ascend 950DT validation run used TP4 with a 131,072-token context limit and
+answered 28 of 30 AIME 2026 questions correctly at high reasoning effort.
+The longest sequence in that run contained 65,948 tokens including the completion.
+
 From the vLLM Ascend repository root, run the regression test with the server stopped.
+The test uses a shorter 2,048-token context to keep CI costs low.
 It compares token IDs from individual requests with those from a mixed-length batch.
 The longer prompt uses 2,040 input tokens and eight generated tokens.
 
@@ -233,9 +241,9 @@ Use these starting points for the eager example. Tune against your own workload.
 
 | Goal | Setting to try | What to check |
 | --- | --- | --- |
-| Longer prompts | Keep chunked prefill enabled and reserve space for the response. | With eight output tokens, the prompt can use up to 2,040 tokens. |
+| Longer prompts | Keep chunked prefill enabled and reserve space for the response. | Check that the prompt and completion together fit within 131,072 tokens. |
 | Low latency | Send one request at a time. | Measure time to first token and time per output token. |
-| Higher throughput | Start with two concurrent requests and increase the sequence limit gradually. | Check throughput, tail latency and available KV cache memory. |
+| Higher throughput | Start with two concurrent requests and increase client concurrency gradually. | Check throughput, tail latency and available KV cache memory. |
 
 ### 9.2 Tuning Guidelines
 
@@ -248,6 +256,7 @@ See the [public FAQs](../../faqs.md) for general installation and runtime issues
 
 **Why does the server reject a prompt that fits the checkpoint's advertised context?**
 
-This example limits the total sequence to the decoder's 2,048-token sliding window.
-Count input tokens after tokenization, including any special tokens, and leave room for
-`max_tokens`. Validate sliding-window behavior separately before increasing the context limit.
+The server enforces `--max-model-len` across the prompt and completion. The 2,048-token
+sliding window applies only to local attention layers. Count special tokens and reserve
+space for `max_tokens`. The full 1,048,576-token context has not been validated on
+Ascend 950DT. Check KV cache capacity and verify longer requests before raising the limit.
