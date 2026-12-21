@@ -91,7 +91,7 @@ def _media_url(mime: str, data: bytes) -> str:
 
 
 def _video(path: Path, colors: tuple[str, str]) -> bytes:
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 8, (336, 336))
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"), 8, (336, 336))
     assert writer.isOpened(), "Could not create the MP4 test fixture"
     try:
         for color in colors:
