@@ -9,6 +9,7 @@ every fourth layer. This guide covers BF16 text, image and video inference on As
 The regression uses the vLLM Ascend development branch with the vLLM revision
 pinned in [`.github/vllm-main-verified.commit`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/vllm-main-verified.commit).
 Support is experimental. The settings below describe the initial validation configuration.
+The current validated hardware is Ascend 950DT. Validation on Ascend A2 and A3 is planned and pending.
 
 ## 2 Supported Features
 
@@ -256,6 +257,8 @@ Expected answer: `red blue`.
 
 ## 7 Accuracy Evaluation
 
+### 7.1 Functional Verification
+
 Stop the server and run the regression test from the `vllm-ascend` repository root.
 It checks that individual requests and a mixed-length batch produce the expected answers.
 The longer request fills the test's 2,048-token context with 2,040 input tokens and eight
@@ -269,6 +272,19 @@ MUSE_GLIMMER_MODEL_PATH="<YOUR_MODEL_PATH>" python -m pytest -q \
 
 Expect two passing tests. The multimodal regression checks text, two images and two videos with opposite color order. For dataset-level evaluation, see [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md).
 Record the prompt format, reasoning effort and generation limit alongside each score.
+
+### 7.2 Accuracy Results
+
+The following text-generation results were measured using Muse Glimmer 1.5 30B BF16 on Ascend 950DT with eager execution, TP4 and one greedy sample per question.
+
+| Dataset | Correct / Total | Accuracy |
+| --- | ---: | ---: |
+| GSM8K | 1,279 / 1,319 | 96.97% |
+| GPQA Diamond | 160 / 198 | 80.81% |
+| AIME 2026 | 28 / 30 | 93.33% |
+| MMLU-Pro | 10,047 / 12,032 | 83.50% |
+
+The evaluation used an offline vLLM generation driver with the checkpoint chat template. GSM8K, GPQA Diamond and MMLU-Pro used low reasoning effort and a 2,048-token context budget. AIME 2026 used high reasoning effort and a 131,072-token context. Truncated responses and inputs exceeding the evaluation budget count as incorrect.
 
 ## 8 Performance Evaluation
 
