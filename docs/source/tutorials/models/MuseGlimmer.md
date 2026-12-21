@@ -1,26 +1,163 @@
-# Muse Glimmer 1.5 30B
+# Muse Glimmer 1.5 30B (Experimental)
 
-This example runs [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
-in BF16 on four Ascend 950DT devices. It uses the upstream vLLM text decoder
-with tensor parallelism and eager execution.
+## 1 Introduction
 
-## Run offline generation
+Muse Glimmer 1.5 30B is a dense model for tasks such as question answering and mathematical reasoning.
+Its text decoder uses grouped-query attention with a 2,048-token sliding window and full attention
+every fourth layer. This guide runs the text decoder on Ascend 950DT and checks greedy completions
+both online and offline.
 
-Install [vLLM Ascend](../../getting_started/installation.md) and make the checkpoint available
-to all four workers. Save the following as `glimmer.py` and run
-`VLLM_WORKER_MULTIPROC_METHOD=spawn python glimmer.py`.
+The offline regression uses the vLLM Ascend development branch with
+[vLLM at `d85892a6`](https://github.com/vllm-project/vllm/commit/d85892a64f90a9df1c03af975ee7010fee535c6d).
+Support is experimental. The settings below describe the initial validation configuration.
+
+## 2 Supported Features
+
+| Feature | Configuration used in this guide |
+| --- | --- |
+| Hardware and precision | Ascend 950DT, BF16 |
+| Input and output | Text completions only |
+| Execution | Single node, tensor parallelism (TP4), eager mode |
+| Prefill | Chunked prefill enabled, prefix caching disabled |
+| Context | 2,048 tokens including the completion |
+
+See [Supported Models](../../user_guide/support_matrix/supported_models.md) and the
+[Feature Guide](../../user_guide/feature_guide/index.md) for the wider support matrix and configuration options.
+
+## 3 Prerequisites
+
+### 3.1 Model Weight
+
+| Checkpoint | Hardware | Download |
+| --- | --- | --- |
+| Muse Glimmer 1.5 30B BF16 | Ascend 950DT | [Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) or [ModelScope](https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B) |
+
+Download the complete checkpoint, including its tokenizer, configuration and weight shards.
+The regression test uses Hugging Face revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`.
+For example, with the Hugging Face CLI and access to the model, run:
+
+```bash
+hf download meta-models/Muse-Glimmer-1.5-30B \
+    --revision 4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa \
+    --local-dir /models/Muse-Glimmer-1.5-30B
+```
+
+Record the directory visible to all workers, for example `/models/Muse-Glimmer-1.5-30B`.
+Replace `<YOUR_MODEL_PATH>` with that directory in the commands below.
+
+## 4 Installation
+
+For Ascend 950DT, complete the [environment and driver checks](../../getting_started/installation.md#installation-requirements)
+and prepare a clean Python environment with CANN. Follow the
+[source installation guide](../../getting_started/installation.md#installation) using the vLLM revision
+pinned by your vLLM Ascend checkout. From the parent directory of the two source trees, run:
+
+```bash
+git -C vllm checkout "$(cat vllm-ascend/.github/vllm-main-verified.commit)"
+VLLM_TARGET_DEVICE=empty python -m pip install -e ./vllm \
+    --extra-index-url https://download.pytorch.org/whl/cpu/
+python -m pip install -e ./vllm-ascend \
+    --extra-index-url https://download.pytorch.org/whl/cpu/ \
+    --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+    --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
+```
+
+Complete the hardware-specific post-installation steps in the installation guide.
+Verify that the plugin imports and enough devices are visible for TP4:
+
+```bash
+python - <<'PY'
+import torch
+import torch_npu
+import vllm
+import vllm_ascend
+
+assert torch.npu.device_count() >= 4, "Check NPU visibility for TP4"
+print("TP4 device check passed")
+PY
+```
+
+Expected final line:
+
+```text
+TP4 device check passed
+```
+
+## 5 Online Service Deployment {: #5-online-service-deployment }
+
+### 5.1 Single-Node Online Deployment
+
+Run prefill and decode on the same node. The following command uses the offline regression
+settings and binds the service to the local host.
+
+```bash
+# Replace <YOUR_MODEL_PATH> with the directory recorded in Section 3.1.
+export MODEL_PATH="<YOUR_MODEL_PATH>"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+vllm serve "$MODEL_PATH" \
+    --served-model-name muse-glimmer \
+    --host 127.0.0.1 --port 8000 \
+    --language-model-only --dtype bfloat16 \
+    --tensor-parallel-size 4 --enforce-eager \
+    --block-size 128 --no-enable-prefix-caching --enable-chunked-prefill \
+    --max-num-batched-tokens 1024 --max-num-seqs 2 \
+    --max-model-len 2048 --gpu-memory-utilization 0.5
+```
+
+The scheduler can process up to 1,024 tokens per iteration across at most two sequences.
+Longer prompts span multiple prefill iterations. The memory utilization setting reserves a
+target fraction of 0.5 of each device's memory for the engine.
+
+Check readiness from another terminal. If the check fails, inspect the startup log and the
+[FAQ](#10-faq) before sending requests.
+
+```bash
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
+```
+
+Expected output:
+
+```text
+200
+```
+
+## 6 Functional Verification
+
+Send two raw prompts. The command prints the first word of each completion in input order.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"muse-glimmer","prompt":["The capital of France is","2 + 2 ="],"temperature":0,"max_tokens":8}' \
+    | python -c 'import json, sys
+for choice in sorted(json.load(sys.stdin)["choices"], key=lambda c: c["index"]):
+    print(choice["text"].split()[0].rstrip("."))'
+```
+
+Expected output:
+
+```text
+Paris
+4
+```
+
+### 6.1 Offline Generation
+
+Stop the server before reusing the devices. Save this example as `glimmer.py`.
 
 ```python
+import os
+
 from vllm import LLM, SamplingParams
 
 if __name__ == "__main__":
     llm = LLM(
-        model="meta-models/Muse-Glimmer-1.5-30B",
-        revision="4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        model=os.environ["MODEL_PATH"],
         language_model_only=True,
         dtype="bfloat16",
         tensor_parallel_size=4,
         enforce_eager=True,
+        block_size=128,
         enable_prefix_caching=False,
         enable_chunked_prefill=True,
         max_num_batched_tokens=1024,
@@ -29,17 +166,88 @@ if __name__ == "__main__":
         gpu_memory_utilization=0.5,
     )
     prompts = ["The capital of France is", "2 + 2 ="]
-    for result in llm.generate(prompts, SamplingParams(temperature=0, max_tokens=8)):
-        print(result.outputs[0].text)
+    params = SamplingParams(temperature=0, max_tokens=8)
+    for result in llm.generate(prompts, params, use_tqdm=False):
+        print(result.outputs[0].text.split()[0].rstrip("."))
 ```
 
-## Validation scope
+```bash
+# Replace <YOUR_MODEL_PATH> with the directory recorded in Section 3.1.
+MODEL_PATH="<YOUR_MODEL_PATH>" VLLM_WORKER_MULTIPROC_METHOD=spawn python glimmer.py
+```
 
-The example limits each request to 2,048 tokens including generated tokens.
-This keeps the entire sequence inside the decoder's sliding window.
-For eight output tokens, use at most 2,040 input tokens. Longer contexts
-need separate sliding-window validation.
+The final two lines should match the online example.
 
-The example uses raw text completions. The four-device regression test compares
-the generated token IDs for individual requests and a mixed-length batch.
-It includes a 2,040-token prompt to exercise chunked prefill.
+## 7 Accuracy Evaluation
+
+From the vLLM Ascend repository root, run the regression test with the server stopped.
+It compares token IDs from individual requests with those from a mixed-length batch.
+The longer prompt uses 2,040 input tokens and eight generated tokens.
+
+```bash
+# Replace <YOUR_MODEL_PATH> with the directory recorded in Section 3.1.
+MUSE_GLIMMER_MODEL_PATH="<YOUR_MODEL_PATH>" python -m pytest -q \
+    tests/e2e/pull_request/four_card/test_muse_glimmer.py::test_muse_glimmer_text_tp4_eager
+```
+
+Expect one passing test. For dataset-level evaluation, see [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md).
+Record the prompt format, reasoning effort and generation limit alongside each score.
+
+## 8 Performance Evaluation
+
+Restart the server from Section 5.1. Warm it up with Section 6, then measure short completions
+with the [serving benchmark](../../developer_guide/performance_and_debug/performance_benchmark.md).
+
+```bash
+# Replace <YOUR_MODEL_PATH> with the directory recorded in Section 3.1.
+vllm bench serve --backend vllm --base-url http://127.0.0.1:8000 \
+    --model muse-glimmer --tokenizer "<YOUR_MODEL_PATH>" \
+    --dataset-name random --random-input-len 512 --random-output-len 128 \
+    --num-prompts 32 --max-concurrency 2 --ignore-eos \
+    --save-result --result-dir . --result-filename glimmer.json
+python - <<'PY'
+import json
+
+with open("glimmer.json", encoding="utf-8") as f:
+    result = json.load(f)
+print("Completed requests:", result["completed"])
+print("Generated tokens:", result["total_output_tokens"])
+PY
+```
+
+Expected summary for a successful run with fixed output length:
+
+```text
+Completed requests: 32
+Generated tokens: 4096
+```
+
+Compare output tokens per second, time to first token and time per output token in the
+benchmark report. Keep prompt lengths, concurrency and sampling settings fixed across runs.
+
+## 9 Performance Tuning
+
+### 9.1 Recommended Configurations
+
+Use these starting points for the eager example. Tune against your own workload.
+
+| Goal | Setting to try | What to check |
+| --- | --- | --- |
+| Longer prompts | Keep chunked prefill enabled and reserve space for the response. | With eight output tokens, the prompt can use up to 2,040 tokens. |
+| Low latency | Send one request at a time. | Measure time to first token and time per output token. |
+| Higher throughput | Start with two concurrent requests and increase the sequence limit gradually. | Check throughput, tail latency and available KV cache memory. |
+
+### 9.2 Tuning Guidelines
+
+See [Performance tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md)
+and the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) before combining features.
+
+## 10 FAQ
+
+See the [public FAQs](../../faqs.md) for general installation and runtime issues.
+
+**Why does the server reject a prompt that fits the checkpoint's advertised context?**
+
+This example limits the total sequence to the decoder's 2,048-token sliding window.
+Count input tokens after tokenization, including any special tokens, and leave room for
+`max_tokens`. Validate sliding-window behavior separately before increasing the context limit.
